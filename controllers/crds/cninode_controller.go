@@ -315,6 +315,10 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			r.log.Info("creating CNINode after it has been deleted as node still exists", "cniNode", cniNode.Name)
 			recreateCNINodeCallCount.Inc()
 			if err := r.createCNINodeForNode(ctx, node, state); err != nil {
+				if err == errNodeInstanceIDMissing {
+					// Not a create failure: retry once the Node carries its instance ID.
+					return ctrl.Result{}, err
+				}
 				recreateCNINodeErrCount.Inc()
 				// raise event on if CNINode is deleted and could not be recreated by controller
 				utils.SendNodeEventWithNodeName(r.k8sAPI, node.Name, utils.CNINodeCreateFailed,
