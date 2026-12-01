@@ -351,15 +351,16 @@ func TestBranchENIProvider_FallbackAfterDeleteNodeKeepsCheckpointCleared(t *test
 	ctrl := gomock.NewController(t)
 	provider, mockPodAPI, _, mockK8sAPI := getProviderAndMocks(ctrl)
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-	provider.trunkENICache[NodeName] = fakeTrunk
+	provider.trunkENICache["i-0deleted"] = fakeTrunk
 
 	mockPodAPI.EXPECT().GetRunningPodsOnNode(NodeName).Return(nil, nil)
 	mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(nil)
+	fakeTrunk.EXPECT().InstanceID().Return("i-0deleted").AnyTimes()
 	fakeTrunk.EXPECT().PrepareForAllocation(gomock.Any()).
 		DoAndReturn(func(listPods func() ([]v1.Pod, error)) (ec2.EC2Instance, error) {
 			_, err := listPods()
 			assert.NoError(t, err)
-			_, err = provider.DeleteNode(NodeName, "")
+			_, err = provider.DeleteNode(NodeName, "i-0deleted")
 			assert.NoError(t, err)
 			return mock_ec2.NewMockEC2Instance(ctrl), nil
 		})
@@ -415,21 +416,32 @@ func TestBranchENIProvider_DeleteNodeClearsTheCheckpoint(t *testing.T) {
 			mockWorker := mock_worker.NewMockWorker(ctrl)
 			provider.workerPool = mockWorker
 			fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-			provider.trunkENICache[NodeName] = fakeTrunk
+			fakeTrunk.EXPECT().InstanceID().Return("i-0deleted").AnyTimes()
+			provider.trunkENICache["i-0deleted"] = fakeTrunk
 			mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(test.clearErr)
 			if test.wantRetry {
 				mockWorker.EXPECT().SubmitJobAfter(worker.NewOnDemandClearCheckpointJob(NodeName), checkpointClearRetryPeriod)
 			}
 			failuresBefore := checkpointPersistErrorCount(t)
 
-			result, err := provider.DeleteNode(NodeName, "")
+			result, err := provider.DeleteNode(NodeName, "i-0deleted")
 
 			assert.NoError(t, err)
 			assert.Equal(t, k8sCtrl.Result{}, result)
-			assert.NotContains(t, provider.trunkENICache, NodeName)
+			assert.NotContains(t, provider.trunkENICache, "i-0deleted")
 			assert.Equal(t, failuresBefore+test.wantCounts, checkpointPersistErrorCount(t))
 		})
 	}
+}
+
+// DeleteNode without the instance it was scheduled for must not fall back to a name lookup: the name could resolve
+// the trunk of a replacement instance that reused the node name.
+func TestBranchENIProvider_DeleteNodeRequiresInstanceID(t *testing.T) {
+	provider := getProvider()
+
+	_, err := provider.DeleteNode(NodeName, "")
+
+	assert.ErrorIs(t, err, ErrMissingInstanceID)
 }
 
 // The clear-only job retries until the clear succeeds, and stops once the node is managed again, because that
