@@ -487,7 +487,7 @@ func (d *Manager) RunInstanceWithPrivateIP(
 
 	var instanceID string
 	var lastErr error
-	err := wait.PollUntilContextTimeout(ctx, utils.PollIntervalShort, utils.ResourceCreationTimeout, true,
+	err := wait.PollUntilContextTimeout(ctx, utils.PollIntervalShort, utils.PrivateIPReleaseTimeout, true,
 		func(ctx context.Context) (bool, error) {
 			out, err := d.ec2Client.RunInstances(ctx, input)
 			if err != nil {
