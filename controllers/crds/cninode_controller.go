@@ -63,6 +63,11 @@ var (
 	errNodeInstanceIDMissing = fmt.Errorf("current Node instance ID is empty")
 )
 
+// nodeInstanceIDWaitPeriod bounds the wait for a Node that registered before its providerID was set: the Node watch
+// is Create-only, so the update that adds the ID never wakes the reconciler, and the workqueue error backoff would
+// otherwise stretch the retry toward its 1000 s cap.
+const nodeInstanceIDWaitPeriod = 10 * time.Second
+
 func prometheusRegister() {
 	prometheusRegistered = true
 
@@ -143,7 +148,7 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				state := r.pendingFeaturesFor(req.Name)
 				if err := r.createCNINodeForNode(ctx, node, state); err != nil {
 					if err == errNodeInstanceIDMissing {
-						return ctrl.Result{}, err
+						return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
 					}
 					recreateCNINodeErrCount.Inc()
 					if r.k8sAPI != nil {
@@ -205,7 +210,7 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if _, ok := takenOver.Spec.Tags[config.NetworkInterfaceNodeIDKey]; ok {
 				instanceID := utils.GetNodeInstanceID(node)
 				if instanceID == "" {
-					return ctrl.Result{}, errNodeInstanceIDMissing
+					return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
 				}
 				takenOver.Spec.Tags[config.NetworkInterfaceNodeIDKey] = instanceID
 			}
@@ -313,7 +318,7 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if err := r.createCNINodeForNode(ctx, node, state); err != nil {
 				if err == errNodeInstanceIDMissing {
 					// Not a create failure: retry once the Node carries its instance ID.
-					return ctrl.Result{}, err
+					return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
 				}
 				recreateCNINodeErrCount.Inc()
 				// raise event on if CNINode is deleted and could not be recreated by controller

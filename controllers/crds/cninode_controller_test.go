@@ -493,8 +493,10 @@ func TestCNINodeReconcile_WaitsForProviderIDBeforeCopyingInstanceIDTag(t *testin
 	})
 
 	result, err := mock.Reconciler.Reconcile(context.Background(), reconcileRequest)
-	assert.ErrorIs(t, err, errNodeInstanceIDMissing)
-	assert.Equal(t, reconcile.Result{}, result)
+	// A bounded requeue, not an error: the Node watch is Create-only, so the providerID update never wakes the
+	// reconciler, and the workqueue error backoff would stretch the retry toward its 1000 s cap.
+	assert.NoError(t, err)
+	assert.Equal(t, reconcile.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, result)
 	assert.Error(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, &v1alpha1.CNINode{}))
 }
 
