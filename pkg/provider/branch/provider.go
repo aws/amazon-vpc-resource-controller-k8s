@@ -156,7 +156,7 @@ func prometheusRegister() {
 			branchProviderOperationLatency,
 			cniNodeCheckpointPersistErrCount)
 		// Expose the series the metrics agent reads at 0, so a scraper that baselines a new family keeps the first error.
-		for _, operation := range []string{"prepare_trunk_for_allocation"} {
+		for _, operation := range []string{"prepare_trunk_for_allocation", "drop_unprepared_trunk"} {
 			branchProviderOperationsErrCount.WithLabelValues(operation)
 		}
 
@@ -334,6 +334,13 @@ func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string) (ctrl
 	// At this point, the finalizer routine should have deleted all available branch ENIs
 	// Any leaked ENIs will be deleted by the periodic cleanup routine if cluster is active
 	// remove trunk from cache and de-initializer the resource provider
+	if trunkENI.NeedsPreparation() && trunkENI.HasPendingDeletions() {
+		// A visibility counter, not an error: the queued ENIs are cleaned, only on the cluster ENI cleaner's
+		// hour-scale schedule instead of by this controller.
+		branchProviderOperationsErrCount.WithLabelValues("drop_unprepared_trunk").Inc()
+		b.log.Info("dropping an unprepared trunk with queued branch ENIs, the cluster ENI cleaner will delete them",
+			"node", nodeName, "instance", instanceID)
+	}
 	b.removeTrunkFromCache(nodeName, trunkENI)
 	// Preparation persists only while its trunk is cached; a re-managed node must cold-init, as no sweep covers it.
 	if result, _ := b.clearCheckpoint(nodeName); result.Requeue {

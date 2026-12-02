@@ -356,6 +356,7 @@ func TestBranchENIProvider_FallbackAfterDeleteNodeKeepsCheckpointCleared(t *test
 	mockPodAPI.EXPECT().GetRunningPodsOnNode(NodeName).Return(nil, nil)
 	mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(nil)
 	fakeTrunk.EXPECT().InstanceID().Return("i-0deleted").AnyTimes()
+	fakeTrunk.EXPECT().NeedsPreparation().Return(false).AnyTimes()
 	fakeTrunk.EXPECT().PrepareForAllocation(gomock.Any()).
 		DoAndReturn(func(listPods func() ([]v1.Pod, error)) (ec2.EC2Instance, error) {
 			_, err := listPods()
@@ -417,6 +418,7 @@ func TestBranchENIProvider_DeleteNodeClearsTheCheckpoint(t *testing.T) {
 			provider.workerPool = mockWorker
 			fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 			fakeTrunk.EXPECT().InstanceID().Return("i-0deleted").AnyTimes()
+			fakeTrunk.EXPECT().NeedsPreparation().Return(false).AnyTimes()
 			provider.trunkENICache["i-0deleted"] = fakeTrunk
 			mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(test.clearErr)
 			if test.wantRetry {
@@ -430,6 +432,39 @@ func TestBranchENIProvider_DeleteNodeClearsTheCheckpoint(t *testing.T) {
 			assert.Equal(t, k8sCtrl.Result{}, result)
 			assert.NotContains(t, provider.trunkENICache, "i-0deleted")
 			assert.Equal(t, failuresBefore+test.wantCounts, checkpointPersistErrorCount(t))
+		})
+	}
+}
+
+// Dropping an unprepared trunk whose branch ENIs still wait in the delete queue hands those ENIs to the cluster ENI
+// cleaner's hour-scale schedule. The drop_unprepared_trunk counter makes that visible; it is not an error.
+func TestBranchENIProvider_DeleteNodeCountsDroppedUnpreparedTrunk(t *testing.T) {
+	tests := map[string]struct {
+		needsPreparation bool
+		pendingDeletions bool
+		wantCount        float64
+	}{
+		"unprepared with queued ENIs is counted": {needsPreparation: true, pendingDeletions: true, wantCount: 1},
+		"prepared trunk is not counted":          {pendingDeletions: true},
+		"nothing queued is not counted":          {needsPreparation: true},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			provider, mockK8sAPI := getProviderAndMockK8sWrapper(ctrl)
+			fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
+			fakeTrunk.EXPECT().InstanceID().Return("i-0deleted").AnyTimes()
+			fakeTrunk.EXPECT().NeedsPreparation().Return(test.needsPreparation).AnyTimes()
+			fakeTrunk.EXPECT().HasPendingDeletions().Return(test.pendingDeletions).AnyTimes()
+			provider.trunkENICache["i-0deleted"] = fakeTrunk
+			mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(nil)
+			counter := branchProviderOperationsErrCount.WithLabelValues("drop_unprepared_trunk")
+			before := writePrometheusMetric(t, counter).GetCounter().GetValue()
+
+			_, err := provider.DeleteNode(NodeName, "i-0deleted")
+
+			assert.NoError(t, err)
+			assert.Equal(t, before+test.wantCount, writePrometheusMetric(t, counter).GetCounter().GetValue())
 		})
 	}
 }

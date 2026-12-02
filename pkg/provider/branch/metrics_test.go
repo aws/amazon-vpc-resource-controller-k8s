@@ -40,7 +40,7 @@ func TestPrometheusRegister_ExposesAgentSeriesAtStartup(t *testing.T) {
 			}
 		}
 	}
-	for _, operation := range []string{"prepare_trunk_for_allocation"} {
+	for _, operation := range []string{"prepare_trunk_for_allocation", "drop_unprepared_trunk"} {
 		assert.True(t, exposed[operation], "branch_provider_operations_err_count{%s=%q} is not exposed", operationLabel, operation)
 	}
 }
