@@ -298,11 +298,7 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			// refreshed object so a feature added by VPC CNI immediately before
 			// finalization is handed off to the replacement too.
 			r.rememberPendingFeatures(cniNode)
-			state := cachedCNINodeState{
-				features:  append([]v1alpha1.Feature(nil), cniNode.Spec.Features...),
-				tags:      maps.Clone(cniNode.Spec.Tags),
-				managedBy: cniNode.Spec.ManagedBy,
-			}
+			state := r.pendingFeaturesFor(cniNode.Name)
 			// wait till CNINode is deleted before recreation as the new object will be created with same name to avoid "object already exists" error
 			if err := r.waitForCNINodeDeletion(client.ObjectKeyFromObject(cniNode)); err != nil {
 				// raise event if CNINode was not deleted after removing the finalizer

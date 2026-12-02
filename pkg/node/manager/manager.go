@@ -237,14 +237,14 @@ func (m *manager) addNode(k8sNode *v1.Node, replaced node.Node) error {
 	nodeName := k8sNode.Name
 	log := m.Log.WithValues("node name", nodeName, "request", "add")
 	replacedManaged := replaced != nil && replaced.IsManaged()
-	if replaced != nil && replaced.GetNodeInstanceID() != "" && utils.GetNodeInstanceID(k8sNode) != "" &&
-		replaced.GetNodeInstanceID() != utils.GetNodeInstanceID(k8sNode) {
-		log.Info("node name was reused by a new instance, replacing the cached node",
-			"replaced instance", replaced.GetNodeInstanceID(), "instance", utils.GetNodeInstanceID(k8sNode))
-	}
 	instanceID := utils.GetNodeInstanceID(k8sNode)
-	if replacedManaged && replaced.GetNodeInstanceID() != "" && instanceID != "" &&
-		replaced.GetNodeInstanceID() != instanceID {
+	reused := replaced != nil && replaced.GetNodeInstanceID() != "" && instanceID != "" &&
+		replaced.GetNodeInstanceID() != instanceID
+	if reused {
+		log.Info("node name was reused by a new instance, replacing the cached node",
+			"replaced instance", replaced.GetNodeInstanceID(), "instance", instanceID)
+	}
+	if reused && replacedManaged {
 		m.countNodeNameReuse(nodeName, instanceID, "cached node")
 	} else if removed, ok := m.removedNodes[nodeName]; ok {
 		if removed.instanceID != instanceID && time.Since(removed.removedAt) < removedNodeRetention {
