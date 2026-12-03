@@ -458,7 +458,7 @@ func TestBranchENIProvider_DeleteNodeCountsDroppedUnpreparedTrunk(t *testing.T) 
 			fakeTrunk.EXPECT().HasPendingDeletions().Return(test.pendingDeletions).AnyTimes()
 			provider.trunkENICache["i-0deleted"] = fakeTrunk
 			mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(nil)
-			counter := branchProviderOperationsErrCount.WithLabelValues("drop_unprepared_trunk")
+			counter := unpreparedTrunkDroppedCount
 			before := writePrometheusMetric(t, counter).GetCounter().GetValue()
 
 			_, err := provider.DeleteNode(NodeName, "i-0deleted")
@@ -467,6 +467,18 @@ func TestBranchENIProvider_DeleteNodeCountsDroppedUnpreparedTrunk(t *testing.T) 
 			assert.Equal(t, before+test.wantCount, writePrometheusMetric(t, counter).GetCounter().GetValue())
 		})
 	}
+}
+
+// A delete for an instance with no cached trunk has nothing to do: the controller restarted since the delete was
+// scheduled, or a second delete was armed for the same instance. It must not fail, or the worker retries it five
+// times and counts it in jobs_failed_count.
+func TestBranchENIProvider_DeleteNodeIgnoresMissingTrunk(t *testing.T) {
+	provider := getProvider()
+
+	result, err := provider.DeleteNode(NodeName, "i-0gone")
+
+	assert.NoError(t, err)
+	assert.Equal(t, k8sCtrl.Result{}, result)
 }
 
 // DeleteNode without the instance it was scheduled for must not fall back to a name lookup: the name could resolve

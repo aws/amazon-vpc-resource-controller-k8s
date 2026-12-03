@@ -94,6 +94,16 @@ var (
 		},
 	)
 
+	// Visibility, not an error: it also fires when a controller restart overlaps node scale-in, and the dropped
+	// trunk's queued branch ENIs are still cleaned, by the cluster ENI cleaner on its own schedule.
+	unpreparedTrunkDroppedCount = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "unprepared_trunk_dropped_total",
+			Help: "Unprepared restored trunks dropped at node deletion with branch ENIs still queued; " +
+				"the cluster ENI cleaner deletes those ENIs",
+		},
+	)
+
 	deleteQueueRequeueRequest = ctrl.Result{RequeueAfter: time.Second * 30, Requeue: true}
 
 	// NodeDeleteRequeueRequestDelay represents the time after which the resources belonging to a node will be cleaned
@@ -154,9 +164,10 @@ func prometheusRegister() {
 		metrics.Registry.MustRegister(
 			branchProviderOperationsErrCount,
 			branchProviderOperationLatency,
-			cniNodeCheckpointPersistErrCount)
+			cniNodeCheckpointPersistErrCount,
+			unpreparedTrunkDroppedCount)
 		// Expose the series the metrics agent reads at 0, so a scraper that baselines a new family keeps the first error.
-		for _, operation := range []string{"prepare_trunk_for_allocation", "drop_unprepared_trunk"} {
+		for _, operation := range []string{"prepare_trunk_for_allocation"} {
 			branchProviderOperationsErrCount.WithLabelValues(operation)
 		}
 
@@ -323,11 +334,10 @@ func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string) (ctrl
 	}
 	trunkENI, isPresent := b.getTrunkByInstanceID(instanceID)
 	if !isPresent {
-		return ctrl.Result{}, fmt.Errorf("failed to find node %s", nodeName)
-	}
-	if trunkENI.InstanceID() != instanceID {
-		b.log.Info("skipping delete of a replaced instance, its node name now belongs to a new instance",
-			"node", nodeName, "replaced instance", instanceID, "instance", trunkENI.InstanceID())
+		// Nothing left to delete: the controller restarted since this delete was scheduled, or a second delete was
+		// armed for the same instance. The cache is keyed by instance ID, so a reused node name cannot resolve here.
+		b.log.Info("ignoring the delete of an instance with no cached trunk",
+			"node", nodeName, "instance", instanceID)
 		return ctrl.Result{}, nil
 	}
 
@@ -335,9 +345,9 @@ func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string) (ctrl
 	// Any leaked ENIs will be deleted by the periodic cleanup routine if cluster is active
 	// remove trunk from cache and de-initializer the resource provider
 	if trunkENI.NeedsPreparation() && trunkENI.HasPendingDeletions() {
-		// A visibility counter, not an error: the queued ENIs are cleaned, only on the cluster ENI cleaner's
-		// hour-scale schedule instead of by this controller.
-		branchProviderOperationsErrCount.WithLabelValues("drop_unprepared_trunk").Inc()
+		// The queued ENIs are cleaned, only on the cluster ENI cleaner's hour-scale schedule instead of by this
+		// controller.
+		unpreparedTrunkDroppedCount.Inc()
 		b.log.Info("dropping an unprepared trunk with queued branch ENIs, the cluster ENI cleaner will delete them",
 			"node", nodeName, "instance", instanceID)
 	}

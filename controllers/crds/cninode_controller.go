@@ -148,6 +148,8 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				state := r.pendingFeaturesFor(req.Name)
 				if err := r.createCNINodeForNode(ctx, node, state); err != nil {
 					if err == errNodeInstanceIDMissing {
+						r.log.V(1).Info("waiting for the Node's instance ID before creating its CNINode",
+							"node", node.Name, "retryAfter", nodeInstanceIDWaitPeriod)
 						return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
 					}
 					recreateCNINodeErrCount.Inc()
@@ -210,6 +212,8 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if _, ok := takenOver.Spec.Tags[config.NetworkInterfaceNodeIDKey]; ok {
 				instanceID := utils.GetNodeInstanceID(node)
 				if instanceID == "" {
+					r.log.V(1).Info("waiting for the Node's instance ID before taking over its CNINode",
+						"node", node.Name, "retryAfter", nodeInstanceIDWaitPeriod)
 					return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
 				}
 				takenOver.Spec.Tags[config.NetworkInterfaceNodeIDKey] = instanceID
@@ -318,6 +322,8 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if err := r.createCNINodeForNode(ctx, node, state); err != nil {
 				if err == errNodeInstanceIDMissing {
 					// Not a create failure: retry once the Node carries its instance ID.
+					r.log.V(1).Info("waiting for the Node's instance ID before recreating its CNINode",
+						"node", node.Name, "retryAfter", nodeInstanceIDWaitPeriod)
 					return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
 				}
 				recreateCNINodeErrCount.Inc()
