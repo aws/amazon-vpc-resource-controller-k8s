@@ -387,6 +387,7 @@ func TestEc2Instance_LoadDetails_InstanceDetailsIsNull(t *testing.T) {
 
 	err := ec2Instance.LoadDetails(mockEC2ApiHelper)
 	assert.NotNil(t, err)
+	assert.NotErrorIs(t, err, ErrInstanceTerminated)
 }
 
 // TestEc2Instance_LoadDetails_InstanceDetails_SubnetID_IsNull tests error is returned if the instance
@@ -401,6 +402,8 @@ func TestEc2Instance_LoadDetails_InstanceDetails_SubnetID_IsNull(t *testing.T) {
 
 	err := ec2Instance.LoadDetails(mockEC2ApiHelper)
 	assert.NotNil(t, err)
+	// No subnet but no terminated state either: not classified as terminated, keeps the retry path.
+	assert.NotErrorIs(t, err, ErrInstanceTerminated)
 }
 
 // TestEc2Instance_LoadDetails_InstanceSubnet_IsNull tests error is returned if the instance subnet
