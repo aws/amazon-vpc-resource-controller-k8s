@@ -25,8 +25,10 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/vpc"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
 
+	"errors"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 	"github.com/go-logr/logr"
 )
 
@@ -104,6 +106,10 @@ type EC2Instance interface {
 	TakeNetworkInterfaces() []ec2types.InstanceNetworkInterface
 }
 
+// ErrInstanceTerminated means the instance no longer runs: EC2 described it without a subnet (its
+// tombstone for about an hour after termination) or no longer knows the ID (InvalidInstanceID.NotFound).
+var ErrInstanceTerminated = errors.New("instance is terminated")
+
 // NewEC2Instance returns a new EC2 Instance type
 func NewEC2Instance(nodeName string, instanceID string, os string, log logr.Logger) EC2Instance {
 	return &ec2Instance{
@@ -121,10 +127,15 @@ func (i *ec2Instance) LoadDetails(ec2APIHelper api.EC2APIHelper) error {
 
 	instance, err := ec2APIHelper.GetInstanceDetails(&i.instanceID)
 	if err != nil {
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "InvalidInstanceID.NotFound" {
+			return fmt.Errorf("%w: %v", ErrInstanceTerminated, err)
+		}
 		return err
 	}
 	if instance == nil || instance.SubnetId == nil {
-		return fmt.Errorf("failed to find instance %s details from EC2 API", i.instanceID)
+		// A terminated instance is still described for about an hour, without a subnet.
+		return fmt.Errorf("%w: instance %s was described without a subnet", ErrInstanceTerminated, i.instanceID)
 	}
 
 	i.instanceSubnetID = *instance.SubnetId

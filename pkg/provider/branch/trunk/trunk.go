@@ -133,6 +133,11 @@ type trunkENI struct {
 	nextPreparationAttempt time.Time
 	preparationBackoff     time.Duration
 	checkpointRejected     bool
+	// mismatchCounted makes the rejected checkpoint count once across cold-initialization retries.
+	mismatchCounted bool
+	// instanceTerminated means EC2 reported this trunk's instance terminated or unknown, so validation
+	// and cold initialization can never succeed; preparation stops calling EC2 until DeleteNode removes the trunk.
+	instanceTerminated bool
 	// ec2ApiHelper is the wrapper interface that provides EC2 API helper functions
 	ec2ApiHelper api.EC2APIHelper
 	// trunkENIId is the interface id of the trunk network interface
