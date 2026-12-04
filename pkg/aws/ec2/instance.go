@@ -134,8 +134,13 @@ func (i *ec2Instance) LoadDetails(ec2APIHelper api.EC2APIHelper) error {
 		return err
 	}
 	if instance == nil || instance.SubnetId == nil {
-		// A terminated instance is still described for about an hour, without a subnet.
-		return fmt.Errorf("%w: instance %s was described without a subnet", ErrInstanceTerminated, i.instanceID)
+		// A terminated instance is still described for about an hour: no subnet, state terminated.
+		// Any other subnet-less shape keeps the generic error and the normal retry path, because
+		// the terminated classification is sticky for the trunk.
+		if instance != nil && instance.State != nil && instance.State.Name == ec2types.InstanceStateNameTerminated {
+			return fmt.Errorf("%w: instance %s was described without a subnet", ErrInstanceTerminated, i.instanceID)
+		}
+		return fmt.Errorf("failed to find instance %s details from EC2 API", i.instanceID)
 	}
 
 	i.instanceSubnetID = *instance.SubnetId

@@ -370,7 +370,9 @@ func testTerminatedInstanceIsNotAMismatch(t *testing.T, reload func(*mock_api.Mo
 	helper.EXPECT().DescribeNetworkInterfaces(gomock.Any()).Return(nil, notFound)
 	reload(helper)
 	mismatch := trunkENIOperationsErrCount.WithLabelValues("restored_checkpoint_mismatch")
+	recovery := trunkENIOperationsErrCount.WithLabelValues("recover_branch_state")
 	mismatchBefore := writeTrunkMetric(t, mismatch)
+	recoveryBefore := writeTrunkMetric(t, recovery)
 
 	_, err := trunk.PrepareForAllocation(listPods)
 	require.Error(t, err)
@@ -384,4 +386,5 @@ func testTerminatedInstanceIsNotAMismatch(t *testing.T, reload func(*mock_api.Mo
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "terminated")
 	require.True(t, trunk.NeedsPreparation())
+	require.Equal(t, recoveryBefore, writeTrunkMetric(t, recovery), "a dead instance's ticks must not count as recovery errors")
 }

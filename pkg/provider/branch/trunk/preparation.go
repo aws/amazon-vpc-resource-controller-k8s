@@ -63,7 +63,11 @@ func (t *trunkENI) PrepareForAllocation(
 	if err != nil {
 		t.preparationBackoff = min(max(2*t.preparationBackoff, preparationPollPeriod), maxPreparationBackoff)
 		t.nextPreparationAttempt = time.Now().Add(t.preparationBackoff)
-		trunkENIOperationsErrCount.WithLabelValues("recover_branch_state").Inc()
+		// A terminated instance is the node's death, not a recovery error: its ticks until
+		// DeleteNode must not inflate the error series.
+		if !errors.Is(err, ec2.ErrInstanceTerminated) {
+			trunkENIOperationsErrCount.WithLabelValues("recover_branch_state").Inc()
+		}
 		return nil, &PreparationDeferred{After: t.preparationBackoff, Err: err}
 	}
 	t.preparationBackoff = 0
@@ -73,11 +77,17 @@ func (t *trunkENI) PrepareForAllocation(
 	return instance, nil
 }
 
+// errTrunkInstanceTerminated keeps ec2.ErrInstanceTerminated in the chain so PrepareForAllocation
+// can tell the node's death apart from a recovery error.
+func errTrunkInstanceTerminated(instanceID string) error {
+	return fmt.Errorf("%w: instance %s; waiting for the node deletion to remove the trunk", ec2.ErrInstanceTerminated, instanceID)
+}
+
 func (t *trunkENI) prepareBranchState(
 	listRunningPods func() ([]v1.Pod, error),
 ) (ec2.EC2Instance, error) {
 	if t.instanceTerminated {
-		return nil, fmt.Errorf("instance %s is terminated; waiting for the node deletion to remove the trunk", t.instance.InstanceID())
+		return nil, errTrunkInstanceTerminated(t.instance.InstanceID())
 	}
 	pods, err := listRunningPods()
 	if err != nil {
@@ -103,17 +113,17 @@ func (t *trunkENI) prepareBranchState(
 			if errors.Is(err, ec2.ErrInstanceTerminated) {
 				t.instanceTerminated = true
 				t.log.Info("instance is terminated; waiting for the node deletion to remove the trunk")
-				return nil, fmt.Errorf("instance %s is terminated; waiting for the node deletion to remove the trunk", t.instance.InstanceID())
+				return nil, errTrunkInstanceTerminated(t.instance.InstanceID())
 			}
 			return nil, fmt.Errorf("loading instance for cold initialization: %w", err)
 		}
-		// The instance answered, so a rejected checkpoint was a real mismatch; count it once.
-		if t.checkpointRejected && !t.mismatchCounted {
-			t.mismatchCounted = true
-			trunkENIOperationsErrCount.WithLabelValues("restored_checkpoint_mismatch").Inc()
-		}
 		if err := t.coldInit(pods); err != nil {
 			return nil, fmt.Errorf("cold initializing restored trunk: %w", err)
+		}
+		// Cold init succeeded, so the instance answered and a rejected checkpoint was a real
+		// mismatch. This runs once: a prepared trunk never re-enters preparation.
+		if t.checkpointRejected {
+			trunkENIOperationsErrCount.WithLabelValues("restored_checkpoint_mismatch").Inc()
 		}
 		return t.instance, nil
 	}
