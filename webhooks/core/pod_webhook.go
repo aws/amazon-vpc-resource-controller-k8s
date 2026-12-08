@@ -235,7 +235,20 @@ func (i *PodMutationWebHook) GetPatchResponse(req admission.Request, pod *corev1
 	log.V(1).Info("mutated the pod with resource limit",
 		"Injected Limits", pod.Spec.Containers[0].Resources.Limits)
 
-	return admission.PatchResponseFromRaw(req.Object.Raw, marshaledPod)
+	// Diff against the request object decoded into the same typed Pod, not against
+	// the raw request. Fields unknown to the vendored k8s.io/api types are absent
+	// from both sides of this diff, so they are left alone instead of being removed.
+	originalPod := &corev1.Pod{}
+	if err := json.Unmarshal(req.Object.Raw, originalPod); err != nil {
+		i.Log.Error(err, "failed to decode the original Pod")
+		return admission.Errored(http.StatusBadRequest, err)
+	}
+	marshaledOriginal, err := json.Marshal(originalPod)
+	if err != nil {
+		i.Log.Error(err, "failed to convert original Pod to JSON")
+		return admission.Errored(http.StatusInternalServerError, err)
+	}
+	return admission.PatchResponseFromRaw(marshaledOriginal, marshaledPod)
 }
 
 func hasWindowsNodeSelector(pod *corev1.Pod) bool {

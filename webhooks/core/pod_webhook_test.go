@@ -544,3 +544,43 @@ func TestPodMutationWebHook_Handle(t *testing.T) {
 func jsonPointer(str string) string {
 	return strings.ReplaceAll(str, "/", "~1")
 }
+
+// Fields that the vendored k8s.io/api types do not know about must not be removed
+// from the Pod when the webhook mutates it.
+func TestPodMutationWebHook_Handle_KeepsUnknownFields(t *testing.T) {
+	schema := runtime.NewScheme()
+	assert.NoError(t, clientgoscheme.AddToScheme(schema))
+
+	raw := []byte(`{"apiVersion":"v1","kind":"Pod",` +
+		`"metadata":{"name":"foo","namespace":"default"},` +
+		`"spec":{"containers":[{"name":"c","image":"img"}],` +
+		`"someFutureField":{"a":"b"},` +
+		`"volumes":[{"name":"v","projected":{"sources":[` +
+		`{"podCertificate":{"credentialBundlePath":"bundle.pem","keyType":"ECDSAP256","signerName":"example.com/id"}}]}}]}}`)
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	sgpMock := mock_utils.NewMockSecurityGroupForPodsAPI(ctrl)
+	sgpMock.EXPECT().GetMatchingSecurityGroupForPods(gomock.Any()).Return([]string{"sg-1"}, nil)
+
+	h := &PodMutationWebHook{
+		decoder:   admission.NewDecoder(schema),
+		Log:       zap.New(),
+		SGPAPI:    sgpMock,
+		Condition: mock_condition.NewMockConditions(ctrl),
+	}
+
+	got := h.Handle(context.TODO(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Object: runtime.RawExtension{Raw: raw},
+		},
+	})
+
+	assert.True(t, got.Allowed)
+	assert.NotEmpty(t, got.Patches)
+	for _, p := range got.Patches {
+		assert.NotEqual(t, "remove", p.Operation, "unexpected remove op at %s", p.Path)
+		assert.NotContains(t, p.Path, "podCertificate")
+		assert.NotContains(t, p.Path, "someFutureField")
+	}
+}
