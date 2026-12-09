@@ -544,3 +544,42 @@ func TestPodMutationWebHook_Handle(t *testing.T) {
 func jsonPointer(str string) string {
 	return strings.ReplaceAll(str, "/", "~1")
 }
+
+// TestPodMutationWebHook_GetPatchResponse_KeepsPodCertificate verifies that the
+// patch does not drop the podCertificate projected volume source (see issue #728).
+func TestPodMutationWebHook_GetPatchResponse_KeepsPodCertificate(t *testing.T) {
+	raw := []byte(`{
+		"apiVersion": "v1",
+		"kind": "Pod",
+		"metadata": {"name": "with-sgp", "namespace": "default"},
+		"spec": {
+			"containers": [{"name": "pause", "image": "registry.k8s.io/pause:3.10"}],
+			"volumes": [{"name": "cert", "projected": {"sources": [{"podCertificate": {
+				"signerName": "example.com/repro",
+				"keyType": "ECDSAP256",
+				"credentialBundlePath": "credential-bundle.pem"
+			}}]}}]
+		}
+	}`)
+	req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Namespace: "default",
+		Object:    runtime.RawExtension{Raw: raw},
+	}}
+
+	pod := &corev1.Pod{}
+	assert.NoError(t, json.Unmarshal(raw, pod))
+	assert.NotNil(t, pod.Spec.Volumes[0].Projected.Sources[0].PodCertificate)
+
+	h := &PodMutationWebHook{Log: zap.New()}
+	h.InitializeEmptyFields(req, pod)
+	pod.Spec.Containers[0].Resources.Limits[config.ResourceNamePodENI] = resource.MustParse(DefaultResourceLimit)
+	pod.Spec.Containers[0].Resources.Requests[config.ResourceNamePodENI] = resource.MustParse(DefaultResourceLimit)
+
+	got := h.GetPatchResponse(req, pod, zap.New())
+
+	assert.True(t, got.Allowed)
+	assert.NotEmpty(t, got.Patches)
+	for _, p := range got.Patches {
+		assert.False(t, strings.HasPrefix(p.Path, "/spec/volumes"), "unexpected patch on volumes: %+v", p)
+	}
+}
