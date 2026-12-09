@@ -18,9 +18,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/go-logr/logr"
+	"gomodules.xyz/jsonpatch/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -248,7 +250,87 @@ func (i *PodMutationWebHook) GetPatchResponse(req admission.Request, pod *corev1
 		i.Log.Error(err, "failed to convert original Pod to JSON")
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
-	return admission.PatchResponseFromRaw(marshaledOriginal, marshaledPod)
+	response := admission.PatchResponseFromRaw(marshaledOriginal, marshaledPod)
+	if response.Patches == nil {
+		return response
+	}
+	// The patch above was computed against the typed Pod, but it is applied to the
+	// raw request. Where the raw request lacks a parent object (for example
+	// "resources" or "limits"), add that whole object instead of a child key.
+	patches, err := rebasePatches(req.Object.Raw, marshaledPod, response.Patches)
+	if err != nil {
+		i.Log.Error(err, "failed to build the patch for the original Pod")
+		return admission.Errored(http.StatusInternalServerError, err)
+	}
+	response.Patches = patches
+	return response
+}
+
+// rebasePatches rewrites patches so that every operation applies to the raw object.
+// If a parent of the target path is missing from raw, the operation becomes an add of
+// the nearest missing ancestor, taking its value from the mutated object.
+func rebasePatches(raw, mutated []byte, patches []jsonpatch.JsonPatchOperation) ([]jsonpatch.JsonPatchOperation, error) {
+	var rawDoc, mutatedDoc interface{}
+	if err := json.Unmarshal(raw, &rawDoc); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(mutated, &mutatedDoc); err != nil {
+		return nil, err
+	}
+	result := make([]jsonpatch.JsonPatchOperation, 0, len(patches))
+	added := map[string]bool{}
+	for _, patch := range patches {
+		segments := strings.Split(strings.TrimPrefix(patch.Path, "/"), "/")
+		for idx := 1; idx < len(segments); idx++ {
+			if _, ok := lookupPointer(rawDoc, segments[:idx+1]); ok {
+				continue
+			}
+			ancestor := segments[:idx+1]
+			if patch.Operation == "remove" {
+				// Nothing to remove, the raw object does not have it.
+				patch = jsonpatch.JsonPatchOperation{}
+				break
+			}
+			value, _ := lookupPointer(mutatedDoc, ancestor)
+			patch = jsonpatch.JsonPatchOperation{
+				Operation: "add",
+				Path:      "/" + strings.Join(ancestor, "/"),
+				Value:     value,
+			}
+			break
+		}
+		if patch.Operation == "" || added[patch.Operation+patch.Path] {
+			continue
+		}
+		added[patch.Operation+patch.Path] = true
+		result = append(result, patch)
+	}
+	return result, nil
+}
+
+// lookupPointer walks a decoded JSON document along escaped JSON pointer segments.
+func lookupPointer(doc interface{}, segments []string) (interface{}, bool) {
+	current := doc
+	for _, segment := range segments {
+		segment = strings.ReplaceAll(strings.ReplaceAll(segment, "~1", "/"), "~0", "~")
+		switch node := current.(type) {
+		case map[string]interface{}:
+			next, ok := node[segment]
+			if !ok {
+				return nil, false
+			}
+			current = next
+		case []interface{}:
+			index, err := strconv.Atoi(segment)
+			if err != nil || index < 0 || index >= len(node) {
+				return nil, false
+			}
+			current = node[index]
+		default:
+			return nil, false
+		}
+	}
+	return current, true
 }
 
 func hasWindowsNodeSelector(pod *corev1.Pod) bool {

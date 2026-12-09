@@ -584,3 +584,55 @@ func TestPodMutationWebHook_Handle_KeepsUnknownFields(t *testing.T) {
 		assert.NotContains(t, p.Path, "someFutureField")
 	}
 }
+
+// The patch is applied to the raw request, so it must not address a child of an
+// object that the raw request does not have.
+func TestPodMutationWebHook_Handle_PatchMatchesRawObject(t *testing.T) {
+	schema := runtime.NewScheme()
+	assert.NoError(t, clientgoscheme.AddToScheme(schema))
+
+	tests := []struct {
+		name      string
+		container string
+		wantPath  string
+		wantKey   bool
+	}{
+		{"resources missing", `{"name":"c","image":"img"}`, "/spec/containers/0/resources", false},
+		{"limits and requests missing", `{"name":"c","image":"img","resources":{}}`, "/spec/containers/0/resources/limits", false},
+		{"limits present", `{"name":"c","image":"img","resources":{"limits":{"cpu":"1"},"requests":{"cpu":"1"}}}`,
+			"/spec/containers/0/resources/limits/" + jsonPointer("vpc.amazonaws.com/pod-eni"), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"foo","namespace":"default"},` +
+				`"spec":{"containers":[` + tt.container + `]}}`)
+
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			sgpMock := mock_utils.NewMockSecurityGroupForPodsAPI(ctrl)
+			sgpMock.EXPECT().GetMatchingSecurityGroupForPods(gomock.Any()).Return([]string{"sg-1"}, nil)
+
+			h := &PodMutationWebHook{
+				decoder:   admission.NewDecoder(schema),
+				Log:       zap.New(),
+				SGPAPI:    sgpMock,
+				Condition: mock_condition.NewMockConditions(ctrl),
+			}
+			got := h.Handle(context.TODO(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{Object: runtime.RawExtension{Raw: raw}},
+			})
+			assert.True(t, got.Allowed)
+
+			var rawDoc interface{}
+			assert.NoError(t, json.Unmarshal(raw, &rawDoc))
+			paths := map[string]bool{}
+			for _, p := range got.Patches {
+				paths[p.Path] = true
+				segments := strings.Split(strings.TrimPrefix(p.Path, "/"), "/")
+				_, parentExists := lookupPointer(rawDoc, segments[:len(segments)-1])
+				assert.True(t, parentExists, "patch %s %s has no parent in the raw object", p.Operation, p.Path)
+			}
+			assert.True(t, paths[tt.wantPath], "missing patch at %s, got %v", tt.wantPath, got.Patches)
+		})
+	}
+}
