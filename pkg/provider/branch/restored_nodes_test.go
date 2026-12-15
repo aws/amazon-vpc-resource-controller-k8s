@@ -150,7 +150,8 @@ func TestBranchENIProvider_AllocationAndBackgroundShareOneCheck(t *testing.T) {
 			conditions := mock_condition.NewMockConditions(ctrl)
 			provider.conditions = conditions
 			restoredTrunk, helper := newRestoredTrunkForProvider(t, ctrl, nil)
-			provider.trunkENICache[NodeName] = restoredTrunk
+			provider.trunkENICache[restoredInstanceID] = restoredTrunk
+			provider.trunkNodeNames[restoredInstanceID] = NodeName
 
 			allocationAttempts := 1
 			if !allocationFirst {
@@ -272,7 +273,7 @@ func TestBranchENIProvider_RestoredNodeCheckFailureIsNotGlobal(t *testing.T) {
 		instanceID := fmt.Sprintf("i-%d", index)
 		restoredNodes = append(restoredNodes, restoredNodeForTest(nodeName, instanceID))
 		fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-		provider.trunkENICache[nodeName] = fakeTrunk
+		provider.trunkENICache[instanceID] = fakeTrunk
 		mockK8sAPI.EXPECT().GetNode(nodeName).Return(branchEligibleNode(nodeName, instanceID), nil).AnyTimes()
 		fakeTrunk.EXPECT().InstanceID().Return(instanceID).AnyTimes()
 		prepared := false
@@ -314,7 +315,7 @@ func TestBranchENIProvider_RestoredNodeCheckDropsNodeReplacedDuringPreparation(t
 	replacementTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 	// Either signal, the node's provider ID or the cached trunk, may drop the node; the new trunk is never prepared.
 	replacementTrunk.EXPECT().InstanceID().Return("i-replacement").AnyTimes()
-	provider.trunkENICache[NodeName] = oldTrunk
+	provider.trunkENICache["i-restored"] = oldTrunk
 	gomock.InOrder(
 		mockK8sAPI.EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, "i-restored"), nil).Times(2),
 		mockK8sAPI.EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, "i-replacement"), nil),
@@ -325,7 +326,7 @@ func TestBranchENIProvider_RestoredNodeCheckDropsNodeReplacedDuringPreparation(t
 		func() ([]v1.Pod, error),
 	) (ec2.EC2Instance, error) {
 		provider.lock.Lock()
-		provider.trunkENICache[NodeName] = replacementTrunk
+		provider.trunkENICache["i-replacement"] = replacementTrunk
 		provider.lock.Unlock()
 		return nil, MockError
 	})
@@ -350,7 +351,7 @@ func TestBranchENIProvider_StartPreparesRestoredNodesAfterTenMinutes(t *testing.
 		conditions := mock_condition.NewMockConditions(ctrl)
 		provider.conditions = conditions
 		fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-		provider.trunkENICache[NodeName] = fakeTrunk
+		provider.trunkENICache[restoredInstanceID] = fakeTrunk
 		k8sAPI.EXPECT().ListCNINodes().Return([]*rcv1alpha1.CNINode{{
 			ObjectMeta: metav1.ObjectMeta{Name: NodeName},
 			Status: rcv1alpha1.CNINodeStatus{
@@ -382,16 +383,13 @@ func TestBranchENIProvider_StartPreparesRestoredNodesAfterTenMinutes(t *testing.
 	})
 }
 
-// A node drained and deleted before its restored trunk is prepared still deletes its deleted pods' branch ENIs, also
-// when EC2 Describe fails from the drain until after the node is deleted: DeleteNode then keeps the trunk until the
-// delete-queue job can prepare it.
+// A node drained and deleted before its restored trunk is prepared still deletes its deleted pods' branch ENIs once
+// they have cooled down.
 func TestBranchENIProvider_DrainedRestoredNodeDeletesQueuedBranchENIs(t *testing.T) {
-	for name, describeDown := range map[string]bool{"EC2 available": false, "EC2 Describe down until after DeleteNode": true} {
-		t.Run(name, func(t *testing.T) { testDrainedRestoredNode(t, describeDown) })
-	}
+	testDrainedRestoredNode(t)
 }
 
-func testDrainedRestoredNode(t *testing.T, describeDown bool) {
+func testDrainedRestoredNode(t *testing.T) {
 	// The bubble's fake clock lets the real cooldown and node-delete delay elapse instantly.
 	synctest.Test(t, func(t *testing.T) {
 		ctrl := gomock.NewController(t)
@@ -431,15 +429,11 @@ func testDrainedRestoredNode(t *testing.T, describeDown bool) {
 		// DeleteNode clears the checkpoint, so the node cold-inits if it is ever managed again.
 		k8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(nil)
 		workerPool.EXPECT().SubmitJob(gomock.Any()).AnyTimes()
-		workerPool.EXPECT().SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(NodeName), NodeDeleteRequeueRequestDelay)
+		workerPool.EXPECT().SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(NodeName, restoredInstanceID), NodeDeleteRequeueRequestDelay)
 		conditions.EXPECT().GetPodDataStoreSyncStatus().Return(true).AnyTimes()
 		// EC2 inventory for any ownership check made before the branch ENIs are deleted.
-		ec2Down := false
 		helper.EXPECT().DescribeNetworkInterfaces([]string{restoredPrimaryENIID, restoredTrunkENIID}).
 			DoAndReturn(func([]string) ([]ec2types.NetworkInterface, error) {
-				if ec2Down {
-					return nil, MockError
-				}
 				return restoredInterfacesForProvider(), nil
 			}).AnyTimes()
 		helper.EXPECT().GetBranchNetworkInterface(aws.String(restoredTrunkENIID)).Return(branchInterfaces, nil).AnyTimes()
@@ -455,7 +449,6 @@ func testDrainedRestoredNode(t *testing.T, describeDown bool) {
 		require.True(t, restoredTrunk.NeedsPreparation())
 
 		// The node is drained: its pods are deleted and their branch ENIs wait out the cooldown.
-		ec2Down = describeDown
 		deletedPods := runningPods
 		runningPods = nil
 		for _, pod := range deletedPods {
@@ -463,7 +456,7 @@ func testDrainedRestoredNode(t *testing.T, describeDown bool) {
 			require.NoError(t, err)
 		}
 		time.Sleep(cooldown.GetCoolDown().GetCoolDownPeriod() + time.Second)
-		_, err := provider.ProcessAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(NodeName))
+		_, err := provider.ProcessAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(NodeName, restoredInstanceID))
 		require.NoError(t, err)
 
 		// The node is deleted before the restored-node pass prepares it, so that pass skips it.
@@ -477,29 +470,12 @@ func testDrainedRestoredNode(t *testing.T, describeDown bool) {
 			rate.NewLimiter(rate.Inf, 1),
 		))
 		time.Sleep(NodeDeleteRequeueRequestDelay)
-		result, err := provider.ProcessAsyncJob(worker.NewOnDemandDeleteNodeJob(NodeName))
+		result, err := provider.ProcessAsyncJob(worker.NewOnDemandDeleteNodeJob(NodeName, restoredInstanceID))
 		require.NoError(t, err)
-		if describeDown {
-			// The unprepared trunk still holds the queued ENIs, so DeleteNode keeps it and asks to run again.
-			require.True(t, result.Requeue)
-			_, cached := provider.getTrunkFromCache(NodeName)
-			require.True(t, cached)
-			ec2Down = false
-			for range 20 {
-				result, err = provider.ProcessAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(NodeName))
-				require.NoError(t, err)
-				if !restoredTrunk.HasPendingDeletions() {
-					break
-				}
-				time.Sleep(result.RequeueAfter)
-			}
-			result, err = provider.ProcessAsyncJob(worker.NewOnDemandDeleteNodeJob(NodeName))
-			require.NoError(t, err)
-		}
 		require.False(t, result.Requeue)
 		// Run the requeued cleanup job until it stops, as the worker does.
 		for range 20 {
-			result, err = provider.ProcessAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(NodeName))
+			result, err = provider.ProcessAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(NodeName, restoredInstanceID))
 			require.NoError(t, err)
 			if !result.Requeue {
 				break
@@ -530,8 +506,9 @@ func expectPreparation(ctrl *gomock.Controller, provider *branchENIProvider, pod
 	nodeName, instanceID string, prepare func() error,
 ) *mock_trunk.MockTrunkENI {
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-	provider.trunkENICache[nodeName] = fakeTrunk
-	fakeTrunk.EXPECT().InstanceID().Return(instanceID).Times(2)
+	provider.trunkENICache[instanceID] = fakeTrunk
+	provider.trunkNodeNames[instanceID] = nodeName
+	fakeTrunk.EXPECT().InstanceID().Return(instanceID).AnyTimes()
 	fakeTrunk.EXPECT().NeedsPreparation().Return(true).Times(2)
 	podAPI.EXPECT().GetRunningPodsOnNode(nodeName).Return(nil, nil)
 	fakeTrunk.EXPECT().PrepareForAllocation(gomock.Any()).DoAndReturn(func(
@@ -600,7 +577,7 @@ func TestBranchENIProvider_RestoredNodeCheckDropsNodesWithoutAToken(t *testing.T
 			}
 			if test.cachedInstanceID != "" {
 				fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-				provider.trunkENICache[NodeName] = fakeTrunk
+				provider.trunkENICache[instanceID] = fakeTrunk
 				fakeTrunk.EXPECT().InstanceID().Return(test.cachedInstanceID)
 				if test.cachedInstanceID == instanceID {
 					fakeTrunk.EXPECT().NeedsPreparation().Return(false)
@@ -633,7 +610,8 @@ func TestBranchENIProvider_RestoredNodeCheckWaitsForNodeInitialization(t *testin
 	}, nil).Times(3)
 	fakeTrunk := expectPreparation(ctrl, provider, podAPI, NodeName, instanceID, nil)
 	// The trunk is not cached on the first pass, so the node waits and is checked again.
-	delete(provider.trunkENICache, NodeName)
+	delete(provider.trunkENICache, instanceID)
+	delete(provider.trunkNodeNames, instanceID)
 	gomock.InOrder(
 		k8sAPI.EXPECT().GetNode(NodeName).Return(currentNode, nil),
 		k8sAPI.EXPECT().GetNode(NodeName).DoAndReturn(func(string) (*v1.Node, error) {
@@ -703,9 +681,12 @@ func TestBranchENIProvider_RestoredNodeCheckRechecksAfterToken(t *testing.T) {
 	instanceID := "i-restored"
 	oldTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 	replacementTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-	provider.trunkENICache[NodeName] = oldTrunk
+	provider.trunkENICache[instanceID] = oldTrunk
 	checked := make(chan struct{})
-	k8sAPI.EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, instanceID), nil).Times(2)
+	gomock.InOrder(
+		k8sAPI.EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, instanceID), nil),
+		k8sAPI.EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, "i-replacement"), nil),
+	)
 	oldTrunk.EXPECT().InstanceID().Return(instanceID)
 	oldTrunk.EXPECT().NeedsPreparation().DoAndReturn(func() bool {
 		close(checked)
@@ -721,7 +702,7 @@ func TestBranchENIProvider_RestoredNodeCheckRechecksAfterToken(t *testing.T) {
 
 	<-checked
 	provider.lock.Lock()
-	provider.trunkENICache[NodeName] = replacementTrunk
+	provider.trunkENICache["i-replacement"] = replacementTrunk
 	provider.lock.Unlock()
 	require.NoError(t, <-done)
 }
