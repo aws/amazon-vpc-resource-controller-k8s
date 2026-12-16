@@ -6,6 +6,16 @@ terminates two standalone replacements at the same private IPv4 address.
 The last test deletes and recreates only the suite CNINode while the replacement
 Node stays alive. AWS charges apply. Keep the terminal output for cleanup.
 
+## Full fix
+
+These ranges include the code and tests from each upstream base through the
+tested revision. The controller range includes PR #722 and all follow-up fixes.
+
+| Component | Upstream base | Full diff |
+| --- | --- | --- |
+| VPC Resource Controller | `aws/main` | [`98710fbf...213257b5`](https://github.com/Issacwww/amazon-vpc-resource-controller-k8s/compare/98710fbf543cbcc642a9ce2830636858fc8f49c0...213257b5da109cb7311d905579b67ee154a6568b) |
+| VPC CNI | `aws/master` | [`7fa551cd...ea85b94e`](https://github.com/Issacwww/amazon-vpc-cni-k8s/compare/7fa551cdf66e3f8dd680ddc61d979c69ba9b7141...ea85b94e9d5088dc7bcaaa5ddad9febabac95dc0) |
+
 ## Pick a rollout scenario
 
 The controller branch builds on PR #722 at `938b11bf`. Both changes can ship
@@ -21,13 +31,14 @@ An older IPv6 agent can still lose SGP if the controller changes leaders after
 deletion and before recreation. Use that combination only as a negative control
 for the leader change. A passing standard run does not exercise that window.
 
-## Get the tests on your laptop
+## Test setup
 
 ```bash
 git clone --single-branch --branch review/722-node-ownership \
   https://github.com/Issacwww/amazon-vpc-resource-controller-k8s.git rc-722
 cd rc-722
 git rev-parse HEAD
+git diff --stat 98710fbf...HEAD
 ```
 
 Run these checks without cluster credentials. They cover controller repair,
