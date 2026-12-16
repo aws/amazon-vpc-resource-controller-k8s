@@ -95,10 +95,10 @@ func getProviderAndMocks(ctrl *gomock.Controller) (branchENIProvider, *mock_pod.
 			SGPAPI: mockSGPAPI,
 			K8sAPI: mockK8sAPI,
 		},
-		log:            log,
-		trunkENICache:  make(map[string]trunk.TrunkENI),
-		trunkNodeNames: make(map[string]string),
-		ctx:            ctx,
+		log:              log,
+		trunksByInstance: make(map[string]trunkRegistration),
+		trunksByNode:     make(map[string][]trunk.TrunkENI),
+		ctx:              ctx,
 	}, mockPodAPI, mockSGPAPI, mockK8sAPI
 }
 
@@ -111,9 +111,9 @@ func getProviderAndMockK8sWrapper(ctrl *gomock.Controller) (branchENIProvider, *
 		apiWrapper: api.Wrapper{
 			K8sAPI: mockK8sWrapper,
 		},
-		log:            log,
-		trunkENICache:  make(map[string]trunk.TrunkENI),
-		trunkNodeNames: make(map[string]string),
+		log:              log,
+		trunksByInstance: make(map[string]trunkRegistration),
+		trunksByNode:     make(map[string][]trunk.TrunkENI),
 	}, mockK8sWrapper
 }
 
@@ -128,10 +128,17 @@ func getProviderWithMockWorker(ctrl *gomock.Controller) (branchENIProvider, *moc
 func getProvider() branchENIProvider {
 	log := zap.New(zap.UseDevMode(true)).WithName("branch provider")
 	return branchENIProvider{
-		log:            log,
-		trunkENICache:  make(map[string]trunk.TrunkENI),
-		trunkNodeNames: make(map[string]string),
+		log:              log,
+		trunksByInstance: make(map[string]trunkRegistration),
+		trunksByNode:     make(map[string][]trunk.TrunkENI),
 	}
+}
+
+func cacheCurrentTrunk(t *testing.T, provider *branchENIProvider, current *mock_trunk.MockTrunkENI) {
+	t.Helper()
+	current.EXPECT().InstanceID().Return(restoredInstanceID).AnyTimes()
+	assert.NoError(t, provider.addTrunkToCache(NodeName, current))
+	provider.apiWrapper.K8sAPI.(*mock_k8s.MockK8sWrapper).EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, restoredInstanceID), nil).AnyTimes()
 }
 
 func writePrometheusMetric(t *testing.T, metric prometheus.Metric) *dto.Metric {
@@ -203,10 +210,10 @@ func prepareInitResourceSuccess(
 			K8sAPI: mockK8sAPI,
 			PodAPI: mockPodAPI,
 		},
-		log:            zap.New(zap.UseDevMode(true)).WithName("branch provider"),
-		workerPool:     mockWorker,
-		trunkENICache:  make(map[string]trunk.TrunkENI),
-		trunkNodeNames: make(map[string]string),
+		log:              zap.New(zap.UseDevMode(true)).WithName("branch provider"),
+		workerPool:       mockWorker,
+		trunksByInstance: make(map[string]trunkRegistration),
+		trunksByNode:     make(map[string][]trunk.TrunkENI),
 	}
 
 	mockInstance.EXPECT().Name().Return(NodeName)
@@ -316,7 +323,7 @@ func TestBranchENIProvider_RestoredTrunkFallbackRewritesCheckpoint(t *testing.T)
 			provider, mockPodAPI, _, mockK8sAPI := getProviderAndMocks(ctrl)
 			mockInstance := mock_ec2.NewMockEC2Instance(ctrl)
 			fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-			provider.trunkENICache[NodeName] = fakeTrunk
+			cacheCurrentTrunk(t, &provider, fakeTrunk)
 			state := rcv1alpha1.NodeNetworkState{InstanceID: "i-current"}
 			pods := []v1.Pod{*MockPod1}
 			trunkENIID := "eni-current-trunk"
@@ -350,8 +357,9 @@ func TestBranchENIProvider_RestoredTrunkFallbackRewritesCheckpoint(t *testing.T)
 func TestBranchENIProvider_FallbackAfterDeleteNodeKeepsCheckpointCleared(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	provider, mockPodAPI, _, mockK8sAPI := getProviderAndMocks(ctrl)
+	provider.apiWrapper.K8sAPI.(*mock_k8s.MockK8sWrapper).EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, restoredInstanceID), nil).AnyTimes()
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-	provider.trunkENICache["i-0deleted"] = fakeTrunk
+	provider.trunksByInstance["i-0deleted"] = trunkRegistration{NodeName, fakeTrunk}
 
 	mockPodAPI.EXPECT().GetRunningPodsOnNode(NodeName).Return(nil, nil)
 	mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, "i-0deleted").Return(nil)
@@ -379,9 +387,9 @@ func TestBranchENIProvider_getTrunkFromCache(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	provider := getProvider()
+	provider, _ := getProviderAndMockK8sWrapper(ctrl)
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-	provider.trunkENICache[NodeName] = fakeTrunk
+	cacheCurrentTrunk(t, &provider, fakeTrunk)
 
 	trunkENI, present := provider.getTrunkFromCache(NodeName)
 	assert.True(t, present)
@@ -390,7 +398,8 @@ func TestBranchENIProvider_getTrunkFromCache(t *testing.T) {
 
 // TestBranchENIProvider_getTrunkFromCache_NotExist tests that false is returned when Trunk ENI doesn't exists in the cache
 func TestBranchENIProvider_getTrunkFromCache_NotExist(t *testing.T) {
-	provider := getProvider()
+	provider, kube := getProviderAndMockK8sWrapper(gomock.NewController(t))
+	kube.EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, restoredInstanceID), nil)
 
 	trunkENI, present := provider.getTrunkFromCache(NodeName)
 	assert.False(t, present)
@@ -419,7 +428,7 @@ func TestBranchENIProvider_DeleteNodeClearsTheCheckpoint(t *testing.T) {
 			fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 			fakeTrunk.EXPECT().InstanceID().Return("i-0deleted").AnyTimes()
 			fakeTrunk.EXPECT().NeedsPreparation().Return(false).AnyTimes()
-			provider.trunkENICache["i-0deleted"] = fakeTrunk
+			provider.trunksByInstance["i-0deleted"] = trunkRegistration{NodeName, fakeTrunk}
 			mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, "i-0deleted").Return(test.clearErr)
 			if test.wantRetry {
 				mockWorker.EXPECT().SubmitJobAfter(worker.NewOnDemandClearCheckpointJob(NodeName, "i-0deleted"), checkpointClearRetryPeriod)
@@ -430,7 +439,7 @@ func TestBranchENIProvider_DeleteNodeClearsTheCheckpoint(t *testing.T) {
 
 			assert.NoError(t, err)
 			assert.Equal(t, k8sCtrl.Result{}, result)
-			assert.NotContains(t, provider.trunkENICache, "i-0deleted")
+			assert.NotContains(t, provider.trunksByInstance, "i-0deleted")
 			assert.Equal(t, failuresBefore+test.wantCounts, checkpointPersistErrorCount(t))
 		})
 	}
@@ -456,7 +465,7 @@ func TestBranchENIProvider_DeleteNodeCountsDroppedUnpreparedTrunk(t *testing.T) 
 			fakeTrunk.EXPECT().InstanceID().Return("i-0deleted").AnyTimes()
 			fakeTrunk.EXPECT().NeedsPreparation().Return(test.needsPreparation).AnyTimes()
 			fakeTrunk.EXPECT().HasPendingDeletions().Return(test.pendingDeletions).AnyTimes()
-			provider.trunkENICache["i-0deleted"] = fakeTrunk
+			provider.trunksByInstance["i-0deleted"] = trunkRegistration{NodeName, fakeTrunk}
 			mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, "i-0deleted").Return(nil)
 			counter := unpreparedTrunkDroppedCount
 			before := writePrometheusMetric(t, counter).GetCounter().GetValue()
@@ -509,7 +518,7 @@ func TestBranchENIProvider_ClearCheckpointJob(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			provider, mockK8sAPI := getProviderAndMockK8sWrapper(ctrl)
 			if test.managedAgain {
-				provider.trunkENICache["i-0deleted"] = mock_trunk.NewMockTrunkENI(ctrl)
+				provider.trunksByInstance["i-0deleted"] = trunkRegistration{NodeName, mock_trunk.NewMockTrunkENI(ctrl)}
 			} else {
 				mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, "i-0deleted").Return(test.clearErr)
 			}
@@ -541,7 +550,7 @@ func TestBranchENIProvider_removeTrunkFromCache(t *testing.T) {
 	_, err := provider.DeleteBranchUsedByPods(NodeName, PodUID1)
 	assert.NoError(t, err)
 
-	_, ok := provider.trunkENICache[restoredInstanceID]
+	_, ok := provider.trunksByInstance[restoredInstanceID]
 	assert.False(t, ok)
 }
 
@@ -558,7 +567,7 @@ func TestBranchENIProvider_removeTrunkFromCache_TrunkOfNewInstance(t *testing.T)
 	assert.NoError(t, provider.addTrunkToCache(NodeName, newTrunk))
 	provider.removeTrunkFromCache(NodeName, "i-old")
 
-	assert.Equal(t, newTrunk, provider.trunkENICache["i-new"])
+	assert.Equal(t, newTrunk, provider.trunksByInstance["i-new"].trunk)
 }
 
 // TestBranchENIProvider_removeTrunkFromCache_NotExists tests delete doesn't panic if entry doesn't exist in cache
@@ -581,7 +590,7 @@ func TestBranchENIProvider_addTrunkToCache(t *testing.T) {
 	err := provider.addTrunkToCache(NodeName, fakeTrunk)
 
 	assert.NoError(t, err)
-	trunkENI, ok := provider.trunkENICache[restoredInstanceID]
+	trunkENI, ok := provider.getRegisteredTrunk(NodeName, restoredInstanceID)
 
 	assert.True(t, ok)
 	assert.Equal(t, fakeTrunk, trunkENI)
@@ -597,7 +606,7 @@ func TestBranchENIProvider_addTrunkToCache_AlreadyExist(t *testing.T) {
 
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 	fakeTrunk.EXPECT().InstanceID().Return(restoredInstanceID).AnyTimes()
-	provider.trunkENICache[restoredInstanceID] = fakeTrunk
+	provider.trunksByInstance[restoredInstanceID] = trunkRegistration{NodeName, fakeTrunk}
 
 	err := provider.addTrunkToCache(NodeName, fakeTrunk)
 
@@ -615,11 +624,11 @@ func TestBranchENIProvider_addTrunkToCache_ReplacedInstance(t *testing.T) {
 	oldTrunk.EXPECT().InstanceID().Return("i-0old").AnyTimes()
 	newTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 	newTrunk.EXPECT().InstanceID().Return(restoredInstanceID).AnyTimes()
-	provider.trunkENICache["i-0old"] = oldTrunk
+	provider.trunksByInstance["i-0old"] = trunkRegistration{NodeName, oldTrunk}
 
 	assert.NoError(t, provider.addTrunkToCache(NodeName, newTrunk))
-	assert.Equal(t, oldTrunk, provider.trunkENICache["i-0old"])
-	assert.Equal(t, newTrunk, provider.trunkENICache[restoredInstanceID])
+	assert.Equal(t, oldTrunk, provider.trunksByInstance["i-0old"].trunk)
+	assert.Equal(t, newTrunk, provider.trunksByInstance[restoredInstanceID].trunk)
 }
 
 // TestBranchENIProvider_DeleteBranchUsedByPods tests that ENIs used by pods are pushed to the Cool down Queue by the
@@ -781,7 +790,7 @@ func TestBranchENIProvider_CreateAndAnnotateResources(t *testing.T) {
 	expectedAnnotation, _ := json.Marshal(EniDetails)
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 
-	provider.trunkENICache[NodeName] = fakeTrunk
+	cacheCurrentTrunk(t, &provider, fakeTrunk)
 
 	mockPodAPI.EXPECT().GetPod(MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
 	mockPodAPI.EXPECT().GetPodFromAPIServer(ctx, MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
@@ -810,7 +819,7 @@ func TestBranchENIProvider_CreateBranchENILatencyExcludesPreparation(t *testing.
 
 		provider, mockPodAPI, mockSGPAPI, mockK8sAPI := getProviderAndMocks(ctrl)
 		fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-		provider.trunkENICache[NodeName] = fakeTrunk
+		cacheCurrentTrunk(t, &provider, fakeTrunk)
 		expectedAnnotation, err := json.Marshal(EniDetails)
 		assert.NoError(t, err)
 
@@ -859,7 +868,7 @@ func TestBranchENIProvider_CreateAndAnnotateResources_PrepareFailureRequeuesAllo
 			ctrl := gomock.NewController(t)
 			provider, mockPodAPI, _, mockK8sAPI := getProviderAndMocks(ctrl)
 			fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-			provider.trunkENICache[NodeName] = fakeTrunk
+			cacheCurrentTrunk(t, &provider, fakeTrunk)
 			mockPodAPI.EXPECT().GetPod(MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
 			fakeTrunk.EXPECT().PrepareForAllocation(gomock.Any()).Return(nil, test.prepareErr)
 			if test.wantEvent {
@@ -884,7 +893,7 @@ func TestBranchENIProvider_CreateAndAnnotateResources_AlreadyAnnotated_Cache(t *
 	resCount := 1
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 
-	provider.trunkENICache[NodeName] = fakeTrunk
+	cacheCurrentTrunk(t, &provider, fakeTrunk)
 
 	mockPodWithAnnotation := MockPod1.DeepCopy()
 	mockPodWithAnnotation.Annotations[config.ResourceNamePodENI] = "EniDetails"
@@ -907,7 +916,7 @@ func TestBranchENIProvider_CreateAndAnnotateResources_AlreadyAnnotated_APIServer
 	resCount := 1
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 
-	provider.trunkENICache[NodeName] = fakeTrunk
+	cacheCurrentTrunk(t, &provider, fakeTrunk)
 
 	mockPodWithAnnotation := MockPod1.DeepCopy()
 	mockPodWithAnnotation.Annotations[config.ResourceNamePodENI] = "EniDetails"
@@ -932,7 +941,7 @@ func TestBranchENIProvider_CreateAndAnnotateResources_RequeuesWhenThePodMovedNod
 
 	provider, mockPodAPI, _, _ := getProviderAndMocks(ctrl)
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-	provider.trunkENICache[NodeName] = fakeTrunk
+	cacheCurrentTrunk(t, &provider, fakeTrunk)
 	movedPod := MockPod1.DeepCopy()
 	movedPod.Spec.NodeName = "other-node"
 
@@ -959,7 +968,7 @@ func TestBranchENIProvider_CreateAndAnnotateResources_GetPodError(t *testing.T) 
 	resCount := 1
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 
-	provider.trunkENICache[NodeName] = fakeTrunk
+	cacheCurrentTrunk(t, &provider, fakeTrunk)
 
 	mockPodAPI.EXPECT().GetPod(MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
 	fakeTrunk.EXPECT().PrepareForAllocation(gomock.Any()).Return(nil, nil)
@@ -977,6 +986,7 @@ func TestBranchENIProvider_CreateAndAnnotateResources_TrunkNotPreset(t *testing.
 	defer ctrl.Finish()
 
 	provider, mockPodAPI, _, _ := getProviderAndMocks(ctrl)
+	provider.apiWrapper.K8sAPI.(*mock_k8s.MockK8sWrapper).EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, restoredInstanceID), nil).AnyTimes()
 
 	mockPodAPI.EXPECT().GetPod(MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
 	errCount := branchProviderOperationsErrCount.WithLabelValues("get_trunk_create")
@@ -999,7 +1009,7 @@ func TestBranchENIProvider_CreateAndAnnotateResources_GetSecurityGroup_Error(t *
 	resCount := 1
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 
-	provider.trunkENICache[NodeName] = fakeTrunk
+	cacheCurrentTrunk(t, &provider, fakeTrunk)
 
 	mockPodAPI.EXPECT().GetPod(MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
 	fakeTrunk.EXPECT().PrepareForAllocation(gomock.Any()).Return(nil, nil)
@@ -1023,7 +1033,7 @@ func TestBranchENIProvider_CreateAndAnnotateResources_Annotate_Error(t *testing.
 	expectedAnnotation, _ := json.Marshal(EniDetails)
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 
-	provider.trunkENICache[NodeName] = fakeTrunk
+	cacheCurrentTrunk(t, &provider, fakeTrunk)
 
 	mockPodAPI.EXPECT().GetPod(MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
 	mockPodAPI.EXPECT().GetPodFromAPIServer(ctx, MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
@@ -1054,7 +1064,7 @@ func TestBranchENIProvider_ReconcileNode_NoLeak(t *testing.T) {
 	provider, mockPodAPI, _, _ := getProviderAndMocks(ctrl)
 
 	fakeTrunk1 := mock_trunk.NewMockTrunkENI(ctrl)
-	provider.trunkENICache[NodeName] = fakeTrunk1
+	cacheCurrentTrunk(t, &provider, fakeTrunk1)
 
 	list := &v1.PodList{}
 	mockPodAPI.EXPECT().ListPods(NodeName).Return(list, nil)
@@ -1074,7 +1084,7 @@ func TestBranchENIProvider_ReconcileNode_Leak(t *testing.T) {
 	provider, mockPodAPI, _, _ := getProviderAndMocks(ctrl)
 
 	fakeTrunk1 := mock_trunk.NewMockTrunkENI(ctrl)
-	provider.trunkENICache[NodeName] = fakeTrunk1
+	cacheCurrentTrunk(t, &provider, fakeTrunk1)
 
 	list := &v1.PodList{}
 	mockPodAPI.EXPECT().ListPods(NodeName).Return(list, nil)
@@ -1088,7 +1098,8 @@ func TestBranchENIProvider_ReconcileNode_Leak(t *testing.T) {
 // TestBranchENIProvider_ReconcileNode_TrunkENIDeleted tests that the reconcile job is removed once trunk eni is removed from
 // the cache
 func TestBranchENIProvider_ReconcileNode_TrunkENIDeleted(t *testing.T) {
-	provider := getProvider()
+	provider, kube := getProviderAndMockK8sWrapper(gomock.NewController(t))
+	kube.EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, restoredInstanceID), nil)
 
 	result := provider.ReconcileNode(NodeName)
 	assert.True(t, result)
@@ -1122,12 +1133,12 @@ func TestBranchENIProvider_ProcessDeleteQueue(t *testing.T) {
 	provider := getProvider()
 
 	fakeTrunk1 := mock_trunk.NewMockTrunkENI(ctrl)
-	provider.trunkENICache[NodeName] = fakeTrunk1
+	provider.trunksByInstance[restoredInstanceID] = trunkRegistration{NodeName, fakeTrunk1}
 
 	fakeTrunk1.EXPECT().NeedsPreparation().Return(false)
 	fakeTrunk1.EXPECT().DeleteCooledDownENIs()
 
-	result, err := provider.ProcessDeleteQueue(NodeName, NodeName)
+	result, err := provider.ProcessDeleteQueue(NodeName, restoredInstanceID)
 	assert.NoError(t, err)
 	assert.Equal(t, deleteQueueRequeueRequest, result)
 }
@@ -1154,7 +1165,7 @@ func TestBranchENIProvider_ProcessDeleteQueuePreparesARestoredTrunkWithQueuedENI
 			ctrl := gomock.NewController(t)
 			provider, mockPodAPI, _, _ := getProviderAndMocks(ctrl)
 			fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-			provider.trunkENICache[NodeName] = fakeTrunk
+			provider.trunksByInstance[restoredInstanceID] = trunkRegistration{NodeName, fakeTrunk}
 			calls := []*gomock.Call{
 				fakeTrunk.EXPECT().NeedsPreparation().Return(true),
 				fakeTrunk.EXPECT().HasPendingDeletions().Return(test.pending),
@@ -1171,7 +1182,7 @@ func TestBranchENIProvider_ProcessDeleteQueuePreparesARestoredTrunkWithQueuedENI
 			failures := branchProviderOperationsErrCount.WithLabelValues("prepare_trunk_for_allocation")
 			before := writePrometheusMetric(t, failures).GetCounter().GetValue()
 
-			result, err := provider.ProcessDeleteQueue(NodeName, NodeName)
+			result, err := provider.ProcessDeleteQueue(NodeName, restoredInstanceID)
 
 			assert.NoError(t, err)
 			assert.Equal(t, test.wantResult, result)
@@ -1184,9 +1195,10 @@ func TestBranchENIProvider_Introspect(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	provider := getProvider()
+	provider, kube := getProviderAndMockK8sWrapper(ctrl)
+	kube.EXPECT().GetNode("unregistered-node").Return(nil, MockError)
 	fakeTrunk1 := mock_trunk.NewMockTrunkENI(ctrl)
-	provider.trunkENICache[NodeName] = fakeTrunk1
+	cacheCurrentTrunk(t, &provider, fakeTrunk1)
 
 	expectedResponse := trunk.IntrospectResponse{}
 
@@ -1215,10 +1227,8 @@ func TestBranchENIProvider_IntrospectKeepsTrunksOfReplacedNodes(t *testing.T) {
 	newTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 	oldTrunk.EXPECT().Introspect().Return(oldResponse).Times(2)
 	newTrunk.EXPECT().Introspect().Return(newResponse).Times(2)
-	provider.trunkENICache[oldInstanceID] = oldTrunk
-	provider.trunkENICache[newInstanceID] = newTrunk
-	provider.trunkNodeNames[oldInstanceID] = NodeName
-	provider.trunkNodeNames[newInstanceID] = NodeName
+	provider.trunksByInstance[oldInstanceID] = trunkRegistration{NodeName, oldTrunk}
+	provider.trunksByInstance[newInstanceID] = trunkRegistration{NodeName, newTrunk}
 
 	response := provider.Introspect().(map[string]trunk.IntrospectResponse)
 	assert.Len(t, response, 2)
@@ -1317,8 +1327,7 @@ func TestBranchENIProvider_NodeNameReusedInsideDeleteWindow(t *testing.T) {
 	oldTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 	oldTrunk.EXPECT().InstanceID().Return("i-0old").AnyTimes()
 	oldTrunk.EXPECT().NeedsPreparation().Return(false).AnyTimes()
-	provider.trunkENICache["i-0old"] = oldTrunk
-	provider.trunkNodeNames["i-0old"] = NodeName
+	provider.trunksByInstance["i-0old"] = trunkRegistration{NodeName, oldTrunk}
 
 	oldInstance := mock_ec2.NewMockEC2Instance(ctrl)
 	oldInstance.EXPECT().Name().Return(NodeName).AnyTimes()

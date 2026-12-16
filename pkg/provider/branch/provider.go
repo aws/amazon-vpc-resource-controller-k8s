@@ -114,9 +114,13 @@ var (
 	prometheusRegistered = false
 
 	ErrTrunkExistInCache = fmt.Errorf("trunk eni already exist in cache")
-	ErrTrunkNotInCache   = fmt.Errorf("trunk eni not present in cache")
 	ErrMissingInstanceID = errors.New("instance ID is required")
 )
+
+type trunkRegistration struct {
+	nodeName string
+	trunk    trunk.TrunkENI
+}
 
 // branchENIProvider provides branch ENI to all nodes that support Trunk network interface
 type branchENIProvider struct {
@@ -124,12 +128,9 @@ type branchENIProvider struct {
 	log logr.Logger
 	// lock to prevent concurrent writes to the trunk eni map
 	lock sync.RWMutex
-	// trunkENICache is the map of EC2 instance ID to the trunk ENI. A Kubernetes
-	// Node name can be reused while the old instance's delayed cleanup is pending.
-	trunkENICache map[string]trunk.TrunkENI
 	// A name may have several instances draining, but each instance has one current name.
-	trunkNodeNames map[string]string
-	trunksByNode   map[string][]trunk.TrunkENI
+	trunksByInstance map[string]trunkRegistration
+	trunksByNode     map[string][]trunk.TrunkENI
 	// workerPool is the worker pool and queue for submitting async job
 	workerPool worker.Worker
 	// apiWrapper
@@ -147,13 +148,13 @@ func NewBranchENIProvider(logger logr.Logger, wrapper api.Wrapper,
 	trunk.PrometheusRegister()
 
 	provider := &branchENIProvider{
-		apiWrapper:     wrapper,
-		log:            logger,
-		workerPool:     worker,
-		trunkENICache:  make(map[string]trunk.TrunkENI),
-		trunkNodeNames: make(map[string]string),
-		conditions:     conditions,
-		ctx:            ctx,
+		apiWrapper:       wrapper,
+		log:              logger,
+		workerPool:       worker,
+		trunksByInstance: make(map[string]trunkRegistration),
+		trunksByNode:     make(map[string][]trunk.TrunkENI),
+		conditions:       conditions,
+		ctx:              ctx,
 	}
 	provider.checker = provider.check()
 	return provider
@@ -359,7 +360,7 @@ func (b *branchENIProvider) clearCheckpoint(nodeName, instanceID string) (ctrl.R
 	if instanceID == "" {
 		return ctrl.Result{}, ErrMissingInstanceID
 	}
-	if _, managed := b.getTrunkByInstanceID(instanceID); managed {
+	if _, managed := b.getRegisteredTrunk(nodeName, instanceID); managed {
 		return ctrl.Result{}, nil
 	}
 	if err := b.apiWrapper.K8sAPI.ClearCNINodeCheckpoint(nodeName, instanceID); err != nil && !apierrors.IsNotFound(err) {
@@ -587,25 +588,21 @@ func (b *branchENIProvider) addTrunkToCache(nodeName string, trunkENI trunk.Trun
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
-	if previous := b.trunkENICache[instanceID]; previous != nil {
-		oldName := b.trunkNodeNames[instanceID]
-		if oldName == nodeName || oldName == "" {
+	if previous, ok := b.trunksByInstance[instanceID]; ok {
+		if previous.nodeName == nodeName {
 			return ErrTrunkExistInCache
 		}
-		b.unindexTrunk(oldName, previous)
+		b.unindexTrunk(previous)
 	}
-	if b.trunksByNode == nil {
-		b.trunksByNode = make(map[string][]trunk.TrunkENI)
-	}
-	b.trunkENICache[instanceID] = trunkENI
-	b.trunkNodeNames[instanceID] = nodeName
+	b.trunksByInstance[instanceID] = trunkRegistration{nodeName, trunkENI}
 	b.trunksByNode[nodeName] = append(b.trunksByNode[nodeName], trunkENI)
 	return nil
 }
 
 // unindexTrunk runs under b.lock when an instance leaves or changes names.
-func (b *branchENIProvider) unindexTrunk(nodeName string, old trunk.TrunkENI) {
-	trunks := slices.DeleteFunc(b.trunksByNode[nodeName], func(t trunk.TrunkENI) bool { return t == old })
+func (b *branchENIProvider) unindexTrunk(old trunkRegistration) {
+	nodeName := old.nodeName
+	trunks := slices.DeleteFunc(b.trunksByNode[nodeName], func(t trunk.TrunkENI) bool { return t == old.trunk })
 	if len(trunks) == 0 {
 		delete(b.trunksByNode, nodeName)
 	} else {
@@ -617,45 +614,27 @@ func (b *branchENIProvider) removeTrunkFromCache(nodeName, instanceID string) tr
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
-	if owner := b.trunkNodeNames[instanceID]; owner != "" && owner != nodeName {
+	entry, ok := b.trunksByInstance[instanceID]
+	if !ok || entry.nodeName != nodeName {
 		return nil
 	}
-	cached := b.trunkENICache[instanceID]
-	b.unindexTrunk(nodeName, cached)
-	delete(b.trunkENICache, instanceID)
-	delete(b.trunkNodeNames, instanceID)
-	return cached
+	b.unindexTrunk(entry)
+	delete(b.trunksByInstance, instanceID)
+	return entry.trunk
 }
 
 func (b *branchENIProvider) getRegisteredTrunk(nodeName, instanceID string) (trunk.TrunkENI, bool) {
 	b.lock.RLock()
 	defer b.lock.RUnlock()
 
-	if owner := b.trunkNodeNames[instanceID]; owner != "" && owner != nodeName {
+	entry, ok := b.trunksByInstance[instanceID]
+	if !ok || entry.nodeName != nodeName {
 		return nil, false
 	}
-	cached, present := b.trunkENICache[instanceID]
-	return cached, present
+	return entry.trunk, true
 }
 
-func (b *branchENIProvider) getTrunkByInstanceID(instanceID string) (trunkENI trunk.TrunkENI, present bool) {
-	b.lock.RLock()
-	defer b.lock.RUnlock()
-
-	trunkENI, present = b.trunkENICache[instanceID]
-	return
-}
-
-// Only the current Node can select a trunk for allocation.
 func (b *branchENIProvider) getTrunkFromCache(nodeName string) (trunk.TrunkENI, bool) {
-	b.lock.RLock()
-	if len(b.trunkNodeNames) == 0 {
-		cached, found := b.trunkENICache[nodeName]
-		b.lock.RUnlock()
-		return cached, found
-	}
-	b.lock.RUnlock()
-
 	current, err := b.apiWrapper.K8sAPI.GetNode(nodeName)
 	if err != nil {
 		return nil, false
@@ -693,13 +672,9 @@ func (b *branchENIProvider) Introspect() interface{} {
 	allResponse := make(map[string]trunk.IntrospectResponse)
 	responseKeys := make(map[string]struct{})
 
-	for instanceID, trunkENI := range b.trunkENICache {
-		response := trunkENI.Introspect()
-		nodeName := b.trunkNodeNames[instanceID]
-		if nodeName == "" {
-			nodeName = instanceID
-		}
-		allResponse[introspectionKey(nodeName, instanceID, responseKeys)] = response
+	for instanceID, entry := range b.trunksByInstance {
+		response := entry.trunk.Introspect()
+		allResponse[introspectionKey(entry.nodeName, instanceID, responseKeys)] = response
 	}
 	return allResponse
 }
@@ -711,13 +686,9 @@ func (b *branchENIProvider) IntrospectSummary() interface{} {
 	allResponse := make(map[string]trunk.IntrospectSummaryResponse)
 	responseKeys := make(map[string]struct{})
 
-	for instanceID, trunkENI := range b.trunkENICache {
-		response := trunkENI.Introspect()
-		nodeName := b.trunkNodeNames[instanceID]
-		if nodeName == "" {
-			nodeName = instanceID
-		}
-		allResponse[introspectionKey(nodeName, instanceID, responseKeys)] = changeToIntrospectSummary(response)
+	for instanceID, entry := range b.trunksByInstance {
+		response := entry.trunk.Introspect()
+		allResponse[introspectionKey(entry.nodeName, instanceID, responseKeys)] = changeToIntrospectSummary(response)
 	}
 	return allResponse
 }

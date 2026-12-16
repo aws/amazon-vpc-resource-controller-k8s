@@ -170,7 +170,7 @@ func (b *branchENIProvider) classifyRestoredNode(node restoredNode) (restoredNod
 	}
 	// classifyRestoredNode has already resolved the current Node and verified
 	// its instance ID. Avoid resolving it again through the node-name lookup.
-	trunkENI, present := b.getTrunkByInstanceID(node.instanceID)
+	trunkENI, present := b.getRegisteredTrunk(node.name, node.instanceID)
 	switch {
 	case !present:
 		return restoredNodeInitializationPending, nil
