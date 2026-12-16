@@ -319,8 +319,6 @@ func (p *ipv4Provider) ProcessAsyncJob(job interface{}) (ctrl.Result, error) {
 	return ctrl.Result{}, nil
 }
 
-// createPrivateIPv4AndUpdatePool executes the Create IPv4 workflow by assigning the desired number of IPv4 address
-// provided in the warm pool job
 func (p *ipv4Provider) createPrivateIPv4AndUpdatePool(instanceResource *ResourceProviderAndPool, job *worker.WarmPoolJob) {
 	didSucceed := true
 	ips, err := instanceResource.eniManager.CreateIPV4Resource(job.ResourceCount, config.ResourceTypeIPv4Address, p.apiWrapper.EC2API, p.log)
@@ -342,7 +340,6 @@ func (p *ipv4Provider) reSyncPool(providerAndPool *ResourceProviderAndPool, job 
 	providerAndPool.resourcePool.ReSync(ipV4Resources.PrivateIPv4Addresses)
 }
 
-// deletePrivateIPv4AndUpdatePool executes the Delete IPv4 workflow for the list of IPs provided in the warm pool job
 func (p *ipv4Provider) deletePrivateIPv4AndUpdatePool(instanceResource *ResourceProviderAndPool, job *worker.WarmPoolJob) {
 	didSucceed := true
 	failedIPs, err := instanceResource.eniManager.DeleteIPV4Resource(job.Resources, config.ResourceTypeIPv4Address, p.apiWrapper.EC2API, p.log)

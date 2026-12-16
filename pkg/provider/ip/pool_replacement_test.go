@@ -26,6 +26,7 @@ import (
 	mock_worker "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/worker"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/api"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/pool"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/ip"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/prefix"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/worker"
@@ -98,13 +99,7 @@ func TestWindowsPoolReplacement(t *testing.T) {
 			a, _ := p.GetPool("node")
 			refill, sweep := jobs[worker.OperationCreate], jobs[worker.OperationProcessDeleteQueue]
 			require.True(t, run(sweep).Requeue)
-			// A failed refill triggers a resync. Draining then releases the group found upstream.
-			a.UpdatePool(refill, false, true)
-			resync := a.ReconcilePool()
-			a.ReSync([]string{tc.resource})
-			remove := a.SetToDraining()
-			require.Equal(t, worker.OperationReSyncPool, resync.Operations)
-			require.Equal(t, worker.OperationDeleted, remove.Operations)
+			stale := jobsAfterFailedRefillAndDrain(t, a, refill, tc.resource)
 
 			current := initNode("b")
 			b, _ := p.GetPool("node")
@@ -113,8 +108,7 @@ func TestWindowsPoolReplacement(t *testing.T) {
 			require.Len(t, b.Introspect().WarmResources, 1)
 			require.Equal(t, config.CoolDownPeriod, run(jobs[worker.OperationProcessDeleteQueue]).RequeueAfter)
 
-			// Old work must neither touch B's ENI nor schedule another sweep.
-			for _, job := range []*worker.WarmPoolJob{refill, remove, resync, sweep} {
+			for _, job := range append(stale, sweep) {
 				require.Equal(t, ctrl.Result{}, run(job))
 			}
 			require.NoError(t, p.UpdateResourceCapacity(old))
@@ -133,4 +127,15 @@ func TestWindowsPoolReplacement(t *testing.T) {
 			require.False(t, found)
 		})
 	}
+}
+
+func jobsAfterFailedRefillAndDrain(t *testing.T, p pool.Pool, refill *worker.WarmPoolJob, resource string) []*worker.WarmPoolJob {
+	t.Helper()
+	p.UpdatePool(refill, false, true)
+	resync := p.ReconcilePool()
+	p.ReSync([]string{resource})
+	remove := p.SetToDraining()
+	require.Equal(t, worker.OperationReSyncPool, resync.Operations)
+	require.Equal(t, worker.OperationDeleted, remove.Operations)
+	return []*worker.WarmPoolJob{refill, remove, resync}
 }

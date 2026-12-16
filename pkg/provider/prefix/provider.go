@@ -296,8 +296,6 @@ func (p *ipv4PrefixProvider) ProcessAsyncJob(job interface{}) (ctrl.Result, erro
 	return ctrl.Result{}, nil
 }
 
-// createIPv4PrefixAndUpdatePool executes the Create IPv4 Prefix workflow by assigning enough prefixes to satisfy
-// the desired number of prefixes required by the warm pool job
 func (p *ipv4PrefixProvider) createIPv4PrefixAndUpdatePool(instanceResource *ResourceProviderAndPool, job *worker.WarmPoolJob) {
 	// For successful jobs or non-retryable errors, do not re-sync or reconcile the pool.
 	notRetry := true
@@ -328,7 +326,6 @@ func (p *ipv4PrefixProvider) createIPv4PrefixAndUpdatePool(instanceResource *Res
 	p.updatePoolAndReconcileIfRequired(instanceResource.resourcePool, job, notRetry, prefixAvailable)
 }
 
-// deleteIPv4PrefixAndUpdatePool executes the Delete IPv4 Prefix workflow for the list of prefixes provided in the warm pool job
 func (p *ipv4PrefixProvider) deleteIPv4PrefixAndUpdatePool(instanceResource *ResourceProviderAndPool, job *worker.WarmPoolJob) {
 	didSucceed := true
 	failedResources, err := instanceResource.eniManager.DeleteIPV4Resource(job.Resources, config.ResourceTypeIPv4Prefix,

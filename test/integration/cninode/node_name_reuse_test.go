@@ -175,8 +175,6 @@ func describeNodeNameReuse() {
 	})
 }
 
-// replaceSuiteInstanceWithSameIP terminates the suite instance, launches a new one with the same private IP, and
-// returns the node of the new instance, which has the suite node name.
 func replaceSuiteInstanceWithSameIP(
 	ctx context.Context,
 	launchTemplate ec2types.LaunchTemplateSpecification,

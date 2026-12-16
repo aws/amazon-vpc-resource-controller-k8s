@@ -107,7 +107,7 @@ func (r *PodReconciler) Reconcile(request custom.Request) (ctrl.Result, error) {
 	node, foundInCache := r.NodeManager.GetNode(pod.Spec.NodeName)
 
 	nodeDeletedInCluster := false
-	onlyPodENI := false
+	cleanupPreviousPodENI := false
 	if !isDeleteEvent && r.isNodeExistingInCluster(pod, logger) {
 		if !foundInCache {
 			logger.V(1).Info("pod's node is not yet initialized by the manager, will retry", "Requested", request.NamespacedName.String(), "Cached pod name", pod.ObjectMeta.Name, "Cached pod namespace", pod.ObjectMeta.Namespace)
@@ -127,8 +127,7 @@ func (r *PodReconciler) Reconcile(request custom.Request) (ctrl.Result, error) {
 		if !isDeleteEvent {
 			return ctrl.Result{}, nil
 		}
-		// A previous instance with this name may still own the deleted pod's branch ENI.
-		onlyPodENI = true
+		cleanupPreviousPodENI = true
 	} else if !isDeleteEvent {
 		nodeDeletedInCluster = true
 	}
@@ -140,7 +139,7 @@ func (r *PodReconciler) Reconcile(request custom.Request) (ctrl.Result, error) {
 	// For each resource, if a handler can allocate/de-allocate a resource then delegate the
 	// allocation/de-allocation task to the respective handler
 	for resourceName, totalCount := range aggregateResources {
-		if onlyPodENI && resourceName != config.ResourceNamePodENI {
+		if cleanupPreviousPodENI && resourceName != config.ResourceNamePodENI {
 			continue
 		}
 		// Pod annotation ResourceNameIPAddress has two resource managers: secondary IP and prefix IP;

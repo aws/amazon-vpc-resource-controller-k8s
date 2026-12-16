@@ -127,8 +127,7 @@ type branchENIProvider struct {
 	// log is the logger initialized with branch eni provider value
 	log logr.Logger
 	// lock to prevent concurrent writes to the trunk eni map
-	lock sync.RWMutex
-	// A name may have several instances draining, but each instance has one current name.
+	lock             sync.RWMutex
 	trunksByInstance map[string]trunkRegistration
 	trunksByNode     map[string][]trunk.TrunkENI
 	// workerPool is the worker pool and queue for submitting async job
@@ -327,7 +326,6 @@ func (b *branchENIProvider) ProcessAsyncJob(job interface{}) (ctrl.Result, error
 	return ctrl.Result{}, fmt.Errorf("unsupported operation type")
 }
 
-// DeleteNode retires only the instance and node name that scheduled the delete.
 func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string) (ctrl.Result, error) {
 	if instanceID == "" {
 		return ctrl.Result{}, ErrMissingInstanceID
@@ -573,14 +571,13 @@ func (b *branchENIProvider) DeleteBranchUsedByPods(nodeName string, UID string) 
 	trunks := slices.Clone(b.trunksByNode[nodeName])
 	b.lock.RUnlock()
 
-	var result ctrl.Result
+	var retry ctrl.Result
 	for _, candidate := range trunks {
 		if candidate.PushBranchENIsToCoolDownQueue(UID) {
-			// A busy trunk must not prevent another instance from processing the delete.
-			result = ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}
+			retry = ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}
 		}
 	}
-	return result, nil
+	return retry, nil
 }
 
 func (b *branchENIProvider) addTrunkToCache(nodeName string, trunkENI trunk.TrunkENI) error {
@@ -592,15 +589,14 @@ func (b *branchENIProvider) addTrunkToCache(nodeName string, trunkENI trunk.Trun
 		if previous.nodeName == nodeName {
 			return ErrTrunkExistInCache
 		}
-		b.unindexTrunk(previous)
+		b.unindexTrunkLocked(previous)
 	}
 	b.trunksByInstance[instanceID] = trunkRegistration{nodeName, trunkENI}
 	b.trunksByNode[nodeName] = append(b.trunksByNode[nodeName], trunkENI)
 	return nil
 }
 
-// unindexTrunk runs under b.lock when an instance leaves or changes names.
-func (b *branchENIProvider) unindexTrunk(old trunkRegistration) {
+func (b *branchENIProvider) unindexTrunkLocked(old trunkRegistration) {
 	nodeName := old.nodeName
 	trunks := slices.DeleteFunc(b.trunksByNode[nodeName], func(t trunk.TrunkENI) bool { return t == old.trunk })
 	if len(trunks) == 0 {
@@ -618,7 +614,7 @@ func (b *branchENIProvider) removeTrunkFromCache(nodeName, instanceID string) tr
 	if !ok || entry.nodeName != nodeName {
 		return nil
 	}
-	b.unindexTrunk(entry)
+	b.unindexTrunkLocked(entry)
 	delete(b.trunksByInstance, instanceID)
 	return entry.trunk
 }

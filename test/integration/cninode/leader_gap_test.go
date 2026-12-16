@@ -88,7 +88,6 @@ func runningAgent(ctx context.Context, live client.Reader, node string) (agentId
 	return agentIdentity{}, fmt.Errorf("expected one running aws-node on %s", node)
 }
 
-// A dry-run CREATE must hit the policy before the old object's last finalizer can be released.
 func holdCreation(ctx context.Context, live client.Client, node string) func(context.Context) {
 	const message = "CNINode creation held for leader switch"
 	policy := &admission.ValidatingAdmissionPolicy{
@@ -134,21 +133,25 @@ func switchLeader(ctx context.Context, live client.Client, old *v1alpha1.CNINode
 	Expect(held.DeletionTimestamp).NotTo(BeNil())
 	Expect(held.Finalizers).To(ContainElement(testHoldFinalizer))
 	releaseCNINodeHold(ctx)
-	Eventually(func() bool {
-		return apierrors.IsNotFound(live.Get(ctx, client.ObjectKey{Name: node}, &v1alpha1.CNINode{}))
-	}, testUtils.ResourceCreationTimeout, testUtils.PollIntervalShort).WithContext(ctx).Should(BeTrue())
-
-	// Take the baseline *after* NotFound so an earlier failover cannot satisfy the test.
-	before := &coordination.Lease{}
-	key := client.ObjectKey{Namespace: config.LeaderElectionNamespace, Name: config.LeaderElectionKey}
-	Expect(live.Get(ctx, key, before)).To(Succeed())
-	Expect(ptr.Deref(before.Spec.HolderIdentity, "")).NotTo(BeEmpty())
+	before := leaseAfterDeletion(ctx, live, node)
 	fmt.Printf("CNINode %s absent. Switch the VPC RC leader now (lease %s, holder %s, timeout 3m).\n",
-		node, key, *before.Spec.HolderIdentity)
+		node, client.ObjectKeyFromObject(before), *before.Spec.HolderIdentity)
 	Expect(wait.PollUntilContextTimeout(ctx, time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
 		return leaderChangedDuringGap(ctx, live, node, before)
 	})).To(Succeed())
 	release(ctx)
+}
+
+func leaseAfterDeletion(ctx context.Context, live client.Reader, node string) *coordination.Lease {
+	Eventually(func() bool {
+		return apierrors.IsNotFound(live.Get(ctx, client.ObjectKey{Name: node}, &v1alpha1.CNINode{}))
+	}, testUtils.ResourceCreationTimeout, testUtils.PollIntervalShort).WithContext(ctx).Should(BeTrue())
+
+	before := &coordination.Lease{}
+	key := client.ObjectKey{Namespace: config.LeaderElectionNamespace, Name: config.LeaderElectionKey}
+	Expect(live.Get(ctx, key, before)).To(Succeed())
+	Expect(ptr.Deref(before.Spec.HolderIdentity, "")).NotTo(BeEmpty())
+	return before
 }
 
 func leaderChangedDuringGap(ctx context.Context, live client.Reader, node string, before *coordination.Lease) (bool, error) {
