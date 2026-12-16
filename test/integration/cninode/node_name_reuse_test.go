@@ -16,6 +16,7 @@ package cninode_test
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -33,8 +34,10 @@ import (
 	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -92,7 +95,7 @@ func describeNodeNameReuse() {
 	})
 
 	It("keeps the trunk of the new instance inside the old instance's delete window", func(ctx SpecContext) {
-		newNode := replaceSuiteInstanceWithSameIP(ctx, launchTemplate)
+		newNode := replaceSuiteInstanceWithSameIP(ctx, launchTemplate, true)
 
 		By("waiting past the delayed cleanup of the old instance")
 		time.Sleep(branch.NodeDeleteRequeueRequestDelay + 30*time.Second)
@@ -109,7 +112,19 @@ func describeNodeNameReuse() {
 		Expect(frameWork.NodeManager.UpdateCNINode(oldCNINode, held)).To(Succeed())
 		DeferCleanup(releaseCNINodeHold)
 
-		newNode := replaceSuiteInstanceWithSameIP(ctx, launchTemplate)
+		var live client.Client
+		var oldAgent, newAgent agentIdentity
+		if *leaderGap {
+			cfg, err := clientcmd.BuildConfigFromFlags("", frameWork.Options.KubeConfig)
+			Expect(err).NotTo(HaveOccurred())
+			// The framework's informer cache can lag both the CNINode deletion and the Lease transition.
+			live, err = client.New(cfg, client.Options{Scheme: frameWork.K8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			oldAgent, err = runningAgent(ctx, live, suiteNodeName)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		// IPv6 aws-node may be waiting for a trunk. Only require registration until we release the hold.
+		newNode := replaceSuiteInstanceWithSameIP(ctx, launchTemplate, !*leaderGap)
 
 		By("verifying the deleting CNINode is not re-created for the old owner while it is held")
 		Eventually(func(g Gomega) {
@@ -119,7 +134,19 @@ func describeNodeNameReuse() {
 			g.Expect(cniNode.DeletionTimestamp).ToNot(BeNil())
 		}, testUtils.ResourceCreationTimeout, testUtils.PollIntervalShort).WithContext(ctx).Should(Succeed())
 
-		releaseCNINodeHold(ctx)
+		if *leaderGap {
+			Expect(newNode.Labels).To(HaveKeyWithValue("vpcresources.k8s.aws/cninode-feature-reconciliation", "true"))
+			Eventually(func(g Gomega) {
+				agent, err := runningAgent(ctx, live, newNode.Name)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(agent.podUID).NotTo(Equal(oldAgent.podUID))
+				g.Expect(agent.restarts).To(BeZero())
+				newAgent = agent
+			}, testUtils.ResourceCreationTimeout, testUtils.PollIntervalShort).WithContext(ctx).Should(Succeed())
+			switchLeader(ctx, live, oldCNINode)
+		} else {
+			releaseCNINodeHold(ctx)
+		}
 
 		By("verifying the new CNINode belongs to the new node and keeps the Security Groups for Pods feature")
 		Eventually(func(g Gomega) {
@@ -131,14 +158,29 @@ func describeNodeNameReuse() {
 		}, testUtils.ResourceCreationTimeout, testUtils.PollIntervalShort).WithContext(ctx).Should(Succeed())
 		pod := createPodWithBranchENI(ctx, "after-cninode-replaced")
 		verifyNodeNetworking(ctx, newNode, pod)
+		if *leaderGap {
+			ip, err := netip.ParseAddr(pod.Status.PodIP)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ip.Is6()).To(BeTrue())
+			Expect(runningAgent(ctx, live, newNode.Name)).To(Equal(newAgent))
+			checkpoint, err := expectedNetworkCheckpoint(ctx, suiteNodeInstanceID)
+			Expect(err).NotTo(HaveOccurred())
+			cniNode := &v1alpha1.CNINode{}
+			Expect(live.Get(ctx, client.ObjectKey{Name: newNode.Name}, cniNode)).To(Succeed())
+			Expect(metav1.IsControlledBy(cniNode, newNode)).To(BeTrue())
+			Expect(cniNode.DeletionTimestamp).To(BeNil())
+			Expect(cniNode.Spec.Features).To(ContainElement(HaveField("Name", v1alpha1.SecurityGroupsForPods)))
+			Expect(verifyNetworkCheckpoint(cniNode, checkpoint)).To(Succeed())
+		}
 	})
 }
 
 // replaceSuiteInstanceWithSameIP terminates the suite instance, launches a new one with the same private IP, and
-// returns the Ready node of the new instance, which has the suite node name.
+// returns the node of the new instance, which has the suite node name.
 func replaceSuiteInstanceWithSameIP(
 	ctx context.Context,
 	launchTemplate ec2types.LaunchTemplateSpecification,
+	waitForReady bool,
 ) *v1.Node {
 	old, err := frameWork.EC2Manager.GetInstanceDetailsContext(ctx, suiteNodeInstanceID)
 	Expect(err).ToNot(HaveOccurred())
@@ -147,7 +189,8 @@ func replaceSuiteInstanceWithSameIP(
 	})
 
 	// Pods bound to the old instance would otherwise be handed to the new kubelet with the same node name.
-	Expect(frameWork.PodManager.DeleteAllPodsForcefully(ctx, "role", nodeNameReuseLabel)).To(Succeed())
+	Expect(frameWork.K8sClient.DeleteAllOf(ctx, &v1.Pod{}, client.InNamespace(nodeNameReuseNamespace),
+		client.MatchingLabels{"role": nodeNameReuseLabel}, client.GracePeriodSeconds(0))).To(Succeed())
 
 	// EC2 releases the private IP anywhere from seconds to minutes after termination. Holding the old Node until the
 	// new instance has the IP starts the controller's delayed cleanup right before the new instance boots, and keeps
@@ -155,6 +198,7 @@ func replaceSuiteInstanceWithSameIP(
 	By(fmt.Sprintf("holding node %s until a new instance has its private IP", suiteNodeName))
 	oldNode, err := frameWork.NodeManager.GetNodeContext(ctx, suiteNode())
 	Expect(err).ToNot(HaveOccurred())
+	Expect(frameWork.NodeManager.GetInstanceID(oldNode)).To(Equal(suiteNodeInstanceID))
 	held := oldNode.DeepCopy()
 	controllerutil.AddFinalizer(held, testHoldFinalizer)
 	Expect(frameWork.K8sClient.Patch(ctx, held, client.MergeFrom(oldNode))).To(Succeed())
@@ -192,11 +236,11 @@ func replaceSuiteInstanceWithSameIP(
 			}
 			observed = fmt.Sprintf("node uid %s, provider ID %s, ready %t, created %s", node.UID,
 				node.Spec.ProviderID, nodeWrapper.IsNodeReady(node), node.CreationTimestamp)
-			if frameWork.NodeManager.GetInstanceID(node) != newInstanceID {
+			if node.UID == oldNode.UID || frameWork.NodeManager.GetInstanceID(node) != newInstanceID {
 				return false, nil
 			}
 			newNode = node
-			return nodeWrapper.IsNodeReady(node), nil
+			return !waitForReady || nodeWrapper.IsNodeReady(node), nil
 		})
 	Expect(err).ToNot(HaveOccurred(), "node %s did not register for instance %s, last observed: %s",
 		suiteNodeName, newInstanceID, observed)
@@ -271,7 +315,7 @@ func releaseNodeHold(ctx context.Context, uid types.UID) {
 	controllerutil.RemoveFinalizer(released, testHoldFinalizer)
 	Expect(frameWork.K8sClient.Patch(ctx, released, client.MergeFrom(node))).To(Succeed())
 	if node.DeletionTimestamp.IsZero() {
-		Expect(client.IgnoreNotFound(frameWork.K8sClient.Delete(ctx, released))).To(Succeed())
+		Expect(client.IgnoreNotFound(frameWork.K8sClient.Delete(ctx, released, client.Preconditions{UID: &uid}))).To(Succeed())
 	}
 }
 
@@ -279,10 +323,13 @@ func releaseNodeHold(ctx context.Context, uid types.UID) {
 func releaseCNINodeHold(ctx context.Context) {
 	cniNode := &v1alpha1.CNINode{}
 	err := frameWork.K8sClient.Get(ctx, types.NamespacedName{Name: suiteNodeName}, cniNode)
-	if apierrors.IsNotFound(err) || !controllerutil.ContainsFinalizer(cniNode, testHoldFinalizer) {
+	if apierrors.IsNotFound(err) {
 		return
 	}
 	Expect(err).ToNot(HaveOccurred())
+	if !controllerutil.ContainsFinalizer(cniNode, testHoldFinalizer) {
+		return
+	}
 	released := cniNode.DeepCopy()
 	controllerutil.RemoveFinalizer(released, testHoldFinalizer)
 	Expect(frameWork.NodeManager.UpdateCNINode(cniNode, released)).To(Succeed())

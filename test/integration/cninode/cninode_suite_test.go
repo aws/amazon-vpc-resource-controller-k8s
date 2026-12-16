@@ -16,6 +16,7 @@ package cninode_test
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"testing"
 
@@ -39,6 +40,7 @@ type suiteNodeDetails struct {
 }
 
 var (
+	expectedASGARN      = flag.String("cninode-expected-asg-arn", "", "require this preflighted Auto Scaling group before scaling")
 	frameWork           *framework.Framework
 	suiteASGName        string
 	suiteASGDesiredSize int32
@@ -49,6 +51,10 @@ var (
 )
 
 var _ = SynchronizedBeforeSuite(func(ctx SpecContext) []byte {
+	if *leaderGap {
+		Expect(*cniNodeAutoScalingGroupName).NotTo(BeEmpty())
+		Expect(*expectedASGARN).NotTo(BeEmpty(), "use scripts/test/run-cninode-reuse.sh for the IPv6 leader gap")
+	}
 	initializeFramework()
 
 	nodeList, err := frameWork.NodeManager.GetNodesWithOSContext(ctx, config.OSLinux)
@@ -63,6 +69,9 @@ var _ = SynchronizedBeforeSuite(func(ctx SpecContext) []byte {
 	asg, err := frameWork.AutoScalingManager.DescribeAutoScalingGroup(ctx, asgName)
 	Expect(err).ToNot(HaveOccurred())
 	Expect(asg).To(HaveLen(1))
+	if *expectedASGARN != "" {
+		Expect(aws.ToString(asg[0].AutoScalingGroupARN)).To(Equal(*expectedASGARN))
+	}
 	Expect(asg[0].DesiredCapacity).ToNot(BeNil())
 	Expect(asg[0].MaxSize).ToNot(BeNil())
 
