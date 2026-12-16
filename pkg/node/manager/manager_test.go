@@ -1267,6 +1267,8 @@ func Test_NodeNameReuseMetrics_CNINode(t *testing.T) {
 	restarted.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeName}).Return(stale, nil).AnyTimes()
 	assert.ErrorIs(t, restarted.Manager.AddNode(nodeName), ErrCNINodeNotReady)
 	assert.Equal(t, detected+2, testutil.ToFloat64(nodeNameReuseDetected))
+	assert.NoError(t, restarted.Manager.DeleteNode(nodeName))
+	assert.NotContains(t, restarted.Manager.reusedNodes, nodeName)
 }
 
 // Adding and initializing a node without reuse moves neither counter, and a failed init is not counted.

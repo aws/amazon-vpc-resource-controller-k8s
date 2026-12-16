@@ -2,6 +2,7 @@ package crds
 
 import (
 	"context"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"testing"
 	"time"
 
@@ -543,4 +544,34 @@ func TestCNINodeReconcile_AutoModeNodeDoesNotCreateCNINode(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, reconcile.Result{}, result)
 	assert.Error(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, &v1alpha1.CNINode{}))
+}
+
+func TestReplacementStartsWithoutPreviousInstanceSettings(t *testing.T) {
+	ctx := context.Background()
+	node := mockNodeWithLabel.DeepCopy()
+	node.UID = "uid-new"
+	node.Labels["vpcresources.k8s.aws/cninode-feature-reconciliation"] = "true"
+	node.Spec.ProviderID = "aws:///us-west-2a/i-new"
+	old := &v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: node.Name, UID: "cninode-old",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: node.Name, UID: "uid-old"}},
+		},
+		Spec: v1alpha1.CNINodeSpec{
+			Features: []v1alpha1.Feature{{Name: v1alpha1.CustomNetworking, Value: "old-config"}},
+			Tags:     map[string]string{config.NetworkInterfaceNodeIDKey: "i-old"},
+		},
+	}
+	r := &NewCNINodeMock(gomock.NewController(t), node, old).Reconciler
+	r.rememberPendingFeatures(old)
+	_, err := r.Reconcile(ctx, reconcileRequest)
+	assert.NoError(t, err)
+	actual := &v1alpha1.CNINode{}
+	assert.True(t, apierrors.IsNotFound(r.Get(ctx, reconcileRequest.NamespacedName, actual)))
+	_, err = r.Reconcile(ctx, reconcileRequest)
+	assert.NoError(t, err)
+	assert.NoError(t, r.Get(ctx, reconcileRequest.NamespacedName, actual))
+	assert.Equal(t, node.UID, actual.OwnerReferences[0].UID)
+	assert.Empty(t, actual.Spec.Features)
+	assert.NotContains(t, actual.Spec.Tags, config.NetworkInterfaceNodeIDKey)
 }
