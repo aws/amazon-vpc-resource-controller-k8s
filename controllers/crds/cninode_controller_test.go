@@ -536,6 +536,17 @@ func TestCNINodeReconcile_AutoModeNodeDoesNotCreateCNINode(t *testing.T) {
 	assert.Error(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, &v1alpha1.CNINode{}))
 }
 
+func TestSkipCNINodeCreationForTerminatingNode(t *testing.T) {
+	node := mockNodeWithLabel.DeepCopy()
+	now := metav1.Now()
+	node.DeletionTimestamp = &now
+	node.Finalizers = []string{"example.com/hold"}
+	r := &NewCNINodeMock(gomock.NewController(t), node).Reconciler
+	_, err := r.Reconcile(context.Background(), reconcileRequest)
+	assert.NoError(t, err)
+	assert.True(t, apierrors.IsNotFound(r.Get(context.Background(), reconcileRequest.NamespacedName, &v1alpha1.CNINode{})))
+}
+
 func TestReplacementStartsWithoutPreviousInstanceSettings(t *testing.T) {
 	ctx := context.Background()
 	node := mockNodeWithLabel.DeepCopy()

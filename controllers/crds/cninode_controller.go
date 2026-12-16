@@ -137,39 +137,11 @@ func NewCNINodeReconciler(
 // Reconciler will add the finalizer and cluster name tag if it does not exist and finalize on CNINode on deletion to clean up leaked resource on node
 func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	cniNode := &v1alpha1.CNINode{}
-	if err := r.Client.Get(ctx, req.NamespacedName, cniNode); err != nil {
-		if errors.IsNotFound(err) {
-			node := &v1.Node{}
-			if nodeErr := r.Client.Get(ctx, req.NamespacedName, node); nodeErr == nil {
-				if utils.IsAutoModeNode(node) {
-					return ctrl.Result{}, nil
-				}
-				var state cachedCNINodeState
-				if node.Labels[featureReconciliationLabel] != "true" {
-					state = r.pendingFeaturesFor(req.Name)
-				}
-				if err := r.createCNINodeForNode(ctx, node, state); err != nil {
-					if err == errNodeInstanceIDMissing {
-						r.log.V(1).Info("waiting for the Node's instance ID before creating its CNINode",
-							"node", node.Name, "retryAfter", nodeInstanceIDWaitPeriod)
-						return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
-					}
-					recreateCNINodeErrCount.Inc()
-					if r.k8sAPI != nil {
-						utils.SendNodeEventWithNodeObject(r.k8sAPI, node, utils.CNINodeCreateFailed,
-							"CNINode failed to be created by the vpc-resource-controller and will be retried", v1.EventTypeWarning, r.log)
-					}
-					return ctrl.Result{}, err
-				}
-				r.clearPendingFeatures(req.Name)
-				return ctrl.Result{}, nil
-			} else if !errors.IsNotFound(nodeErr) {
-				return ctrl.Result{}, nodeErr
-			}
-		}
-		// Ignore a CNINode that is gone and has no current Node to own it.
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+	err := r.Get(ctx, req.NamespacedName, cniNode)
+	if err != nil && !errors.IsNotFound(err) {
+		return ctrl.Result{}, err
 	}
+	missing := errors.IsNotFound(err)
 
 	// Skip CNINodes owned by another controller (e.g. EKS Auto Mode). The owning
 	// controller is responsible for the object's tags, finalizers, status, and
@@ -180,22 +152,41 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
-	nodeFound := true
 	node := &v1.Node{}
-	if err := r.Client.Get(ctx, req.NamespacedName, node); err != nil {
-		if errors.IsNotFound(err) {
-			nodeFound = false
-		} else {
-			r.log.Error(err, "failed to get the node object in CNINode reconciliation, will retry")
-			// Requeue request so it can be retried
-			return ctrl.Result{}, err
-		}
+	err = r.Get(ctx, req.NamespacedName, node)
+	if err != nil && !errors.IsNotFound(err) {
+		return ctrl.Result{}, err
 	}
+	nodeFound := err == nil
 	if nodeFound && utils.IsAutoModeNode(node) {
 		return ctrl.Result{}, nil
 	}
 
-	agentPublishesFeatures := nodeFound && node.Labels[featureReconciliationLabel] == "true"
+	agentPublishesFeatures := node.Labels[featureReconciliationLabel] == "true"
+	if missing {
+		if !nodeFound || !node.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, nil
+		}
+		var state cachedCNINodeState
+		if !agentPublishesFeatures {
+			state = r.pendingFeaturesFor(req.Name)
+		}
+		err := r.createCNINodeForNode(ctx, node, state)
+		if err == errNodeInstanceIDMissing {
+			return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
+		}
+		if err != nil {
+			recreateCNINodeErrCount.Inc()
+			if r.k8sAPI != nil {
+				utils.SendNodeEventWithNodeObject(r.k8sAPI, node, utils.CNINodeCreateFailed,
+					"CNINode failed to be created by the vpc-resource-controller and will be retried", v1.EventTypeWarning, r.log)
+			}
+			return ctrl.Result{}, err
+		}
+		r.clearPendingFeatures(req.Name)
+		return ctrl.Result{}, nil
+	}
+
 	if cniNode.DeletionTimestamp.IsZero() {
 		if nodeFound && utils.OwnedByReplacedNode(cniNode.OwnerReferences, node) {
 			if agentPublishesFeatures {
@@ -264,7 +255,6 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, nil
-
 	}
 
 	if !nodeFound && cniNode.Labels[config.NodeLabelOS] == config.OSLinux {
@@ -287,7 +277,6 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if !nodeFound {
 		return ctrl.Result{}, nil
 	}
-	// The delete event normally wins this retry. Both paths re-read the current Node.
 	recreateCNINodeCallCount.Inc()
 	return ctrl.Result{RequeueAfter: time.Second}, nil
 }
