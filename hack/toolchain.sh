@@ -12,7 +12,7 @@ main() {
 tools() {
     go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.0.0-20230216140739-c98506dc3b8e
     go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.18.0
-    go install github.com/google/ko@latest
+    go install github.com/google/ko@v0.19.1
 
     if ! echo "$PATH" | grep -q "${GOPATH:-undefined}/bin\|$HOME/go/bin"; then
         echo "Go workspace's \"bin\" directory is not in PATH. Run 'export PATH=\"\$PATH:\${GOPATH:-\$HOME/go}/bin\"'."
