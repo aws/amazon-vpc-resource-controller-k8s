@@ -420,14 +420,13 @@ func (m *manager) DeleteNode(nodeName string) error {
 
 	log := m.Log.WithValues("node name", nodeName, "request", "delete")
 
+	delete(m.reusedNodes, nodeName)
 	cachedNode, found := m.dataStore[nodeName]
 	if !found {
 		log.Info("node not found in the data store, ignoring the event")
 		return nil
 	}
 	delete(m.dataStore, nodeName)
-
-	delete(m.reusedNodes, nodeName)
 
 	if cachedNode.IsManaged() {
 		m.recordRemovedNode(nodeName, cachedNode.GetNodeInstanceID())

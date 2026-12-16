@@ -33,8 +33,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -90,10 +88,11 @@ type CNINodeReconciler struct {
 	vpcId              string
 	finalizerManager   k8s.FinalizerManager
 	newResourceCleaner func(nodeID string, eC2Wrapper ec2API.EC2Wrapper, vpcID string) cleanup.ResourceCleaner
-	waitForDeletion    func(types.NamespacedName) error
 	pendingFeatures    map[string]cachedCNINodeState
 	pendingFeaturesMu  sync.Mutex
 }
+
+const featureReconciliationLabel = "vpcresources.k8s.aws/cninode-feature-reconciliation"
 
 const pendingFeaturesTTL = 5 * time.Minute
 
@@ -145,7 +144,10 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				if utils.IsAutoModeNode(node) {
 					return ctrl.Result{}, nil
 				}
-				state := r.pendingFeaturesFor(req.Name)
+				var state cachedCNINodeState
+				if node.Labels[featureReconciliationLabel] != "true" {
+					state = r.pendingFeaturesFor(req.Name)
+				}
 				if err := r.createCNINodeForNode(ctx, node, state); err != nil {
 					if err == errNodeInstanceIDMissing {
 						r.log.V(1).Info("waiting for the Node's instance ID before creating its CNINode",
@@ -193,16 +195,14 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
-	if !cniNode.GetDeletionTimestamp().IsZero() {
-		r.rememberPendingFeatures(cniNode)
-	}
-
-	if cniNode.GetDeletionTimestamp().IsZero() {
-		// CNINode is a name-keyed object, but its owner is an individual Node
-		// instance. A different current Node UID means the name was reused.
-		// Take ownership here rather than having the Node reconciler race this
-		// controller over the same object.
+	agentPublishesFeatures := nodeFound && node.Labels[featureReconciliationLabel] == "true"
+	if cniNode.DeletionTimestamp.IsZero() {
 		if nodeFound && utils.OwnedByReplacedNode(cniNode.OwnerReferences, node) {
+			if agentPublishesFeatures {
+				err := r.Delete(ctx, cniNode, client.Preconditions{UID: &cniNode.UID})
+				return ctrl.Result{}, client.IgnoreNotFound(err)
+			}
+			// Older aws-node versions can publish features just once at startup.
 			takenOver := cniNode.DeepCopy()
 			for i := range takenOver.OwnerReferences {
 				if takenOver.OwnerReferences[i].Kind == "Node" && takenOver.OwnerReferences[i].Name == node.Name {
@@ -265,78 +265,31 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{}, nil
 
-	} else { // CNINode is marked for deletion
-		if !nodeFound {
-			//  node is also deleted, proceed with running the cleanup routine and remove the finalizer
+	}
 
-			// run cleanup for Linux nodes only
-			if val, ok := cniNode.ObjectMeta.Labels[config.NodeLabelOS]; ok && val == config.OSLinux {
-				r.log.Info("running the finalizer routine on cniNode", "cniNode", cniNode.Name)
-				// run cleanup when node id is present
-				if nodeID, ok := cniNode.Spec.Tags[config.NetworkInterfaceNodeIDKey]; ok && nodeID != "" {
-					if err := r.newResourceCleaner(nodeID, r.eC2Wrapper, r.vpcId).DeleteLeakedResources(); err != nil {
-						r.log.Error(err, "failed to cleanup resources during node termination")
-						ec2API.NodeTerminationENICleanupFailure.Inc()
-					}
-				}
+	if !nodeFound && cniNode.Labels[config.NodeLabelOS] == config.OSLinux {
+		if nodeID := cniNode.Spec.Tags[config.NetworkInterfaceNodeIDKey]; nodeID != "" {
+			if err := r.newResourceCleaner(nodeID, r.eC2Wrapper, r.vpcId).DeleteLeakedResources(); err != nil {
+				r.log.Error(err, "failed to cleanup resources during node termination")
+				ec2API.NodeTerminationENICleanupFailure.Inc()
 			}
-
-			if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
-				r.log.Error(err, "failed to remove finalizer on CNINode, will retry", "cniNode", cniNode.Name, "finalizer", config.NodeTerminationFinalizer)
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{}, nil
-		} else {
-			// Keep our finalizer until every other finalizer has released the
-			// object. Otherwise the object could disappear between retries and
-			// a later NotFound reconcile would have no features to transfer.
-			if hasFinalizerOtherThan(cniNode.Finalizers, config.NodeTerminationFinalizer) {
-				r.log.Info("waiting for other finalizers before replacing CNINode",
-					"cniNode", cniNode.Name)
-				return ctrl.Result{}, nil
-			}
-
-			// The deletion is irreversible. Keep the features in this reconcile,
-			// delete the old object, then make a fresh object for the current
-			// Node. This makes CNINodeReconciler the sole owner of replacement.
-			if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
-				r.log.Error(err, "failed to remove finalizer on CNINode, will retry")
-				return ctrl.Result{}, err
-			}
-			// RemoveFinalizers refreshes cniNode before patching it. Capture the
-			// refreshed object so a feature added by VPC CNI immediately before
-			// finalization is handed off to the replacement too.
-			r.rememberPendingFeatures(cniNode)
-			state := r.pendingFeaturesFor(cniNode.Name)
-			// wait till CNINode is deleted before recreation as the new object will be created with same name to avoid "object already exists" error
-			if err := r.waitForCNINodeDeletion(client.ObjectKeyFromObject(cniNode)); err != nil {
-				// raise event if CNINode was not deleted after removing the finalizer
-				r.k8sAPI.BroadcastEvent(cniNode, utils.CNINodeDeleteFailed, "CNINode delete failed, will be retried",
-					v1.EventTypeWarning)
-				// requeue to retry CNINode deletion if node exists
-				return ctrl.Result{}, err
-			}
-
-			r.log.Info("creating CNINode after it has been deleted as node still exists", "cniNode", cniNode.Name)
-			recreateCNINodeCallCount.Inc()
-			if err := r.createCNINodeForNode(ctx, node, state); err != nil {
-				if err == errNodeInstanceIDMissing {
-					// Not a create failure: retry once the Node carries its instance ID.
-					r.log.V(1).Info("waiting for the Node's instance ID before recreating its CNINode",
-						"node", node.Name, "retryAfter", nodeInstanceIDWaitPeriod)
-					return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
-				}
-				recreateCNINodeErrCount.Inc()
-				// raise event on if CNINode is deleted and could not be recreated by controller
-				utils.SendNodeEventWithNodeName(r.k8sAPI, node.Name, utils.CNINodeCreateFailed,
-					"CNINode was deleted and failed to be recreated by the vpc-resource-controller", v1.EventTypeWarning, r.log)
-				// return nil as object is deleted and we cannot recreate the object now
-				return ctrl.Result{}, nil
-			}
-			r.log.Info("successfully recreated CNINode", "cniNode", cniNode.Name)
 		}
 	}
-	return ctrl.Result{}, nil
+	if nodeFound && hasFinalizerOtherThan(cniNode.Finalizers, config.NodeTerminationFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
+		return ctrl.Result{}, err
+	}
+	if !agentPublishesFeatures {
+		r.rememberPendingFeatures(cniNode)
+	}
+	if !nodeFound {
+		return ctrl.Result{}, nil
+	}
+	// The delete event normally wins this retry. Both paths re-read the current Node.
+	recreateCNINodeCallCount.Inc()
+	return ctrl.Result{RequeueAfter: time.Second}, nil
 }
 
 func hasFinalizerOtherThan(finalizers []string, expected string) bool {
@@ -410,25 +363,6 @@ func (r *CNINodeReconciler) SetupWithManager(mgr ctrl.Manager, maxNodeConcurrent
 		})).
 		WithOptions(controller.Options{MaxConcurrentReconciles: maxNodeConcurrentReconciles}).
 		Complete(r)
-}
-
-// waitTillCNINodeDeleted waits for CNINode to be deleted with timeout and returns error
-func (r *CNINodeReconciler) waitTillCNINodeDeleted(nameSpacedCNINode types.NamespacedName) error {
-	oldCNINode := &v1alpha1.CNINode{}
-
-	return wait.PollUntilContextTimeout(context.TODO(), 500*time.Millisecond, time.Second*3, true, func(ctx context.Context) (bool, error) {
-		if err := r.Client.Get(ctx, nameSpacedCNINode, oldCNINode); err != nil && errors.IsNotFound(err) {
-			return true, nil
-		}
-		return false, nil
-	})
-}
-
-func (r *CNINodeReconciler) waitForCNINodeDeletion(nameSpacedCNINode types.NamespacedName) error {
-	if r.waitForDeletion != nil {
-		return r.waitForDeletion(nameSpacedCNINode)
-	}
-	return r.waitTillCNINodeDeleted(nameSpacedCNINode)
 }
 
 func (r *CNINodeReconciler) createCNINodeForNode(ctx context.Context, node *v1.Node, state cachedCNINodeState) error {

@@ -13,6 +13,7 @@ import (
 	ec2API "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2/api"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2/api/cleanup"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
@@ -311,20 +312,11 @@ func TestCNINodeReconcile(t *testing.T) {
 				},
 			},
 			prepare: func(f *fields) {
-				f.mockCNINode.Reconciler.waitForDeletion = func(key types.NamespacedName) error {
-					current := &v1alpha1.CNINode{}
-					if err := f.mockCNINode.Reconciler.Client.Get(context.Background(), key, current); err != nil {
-						return err
-					}
-					current.Finalizers = nil
-					if err := f.mockCNINode.Reconciler.Client.Update(context.Background(), current); err != nil {
-						return err
-					}
-					return client.IgnoreNotFound(f.mockCNINode.Reconciler.Client.Delete(context.Background(), current))
-				}
-				f.mockFinalizerManager.EXPECT().
-					RemoveFinalizers(gomock.Any(), gomock.Any(), config.NodeTerminationFinalizer).
-					Return(nil)
+				r := &f.mockCNINode.Reconciler
+				r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
+				res, err := r.Reconcile(context.Background(), reconcileRequest)
+				assert.NoError(t, err)
+				assert.Positive(t, res.RequeueAfter)
 			},
 			asserts: func(res reconcile.Result, err error, cniNode *v1alpha1.CNINode) {
 				assert.NoError(t, err)
@@ -458,24 +450,22 @@ func TestCNINodeReconcile_RefreshesFeaturesBeforeReplacement(t *testing.T) {
 			object.(*v1alpha1.CNINode).Spec.Features = []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}
 			return nil
 		})
-	mock.Reconciler.waitForDeletion = func(key types.NamespacedName) error {
-		current := &v1alpha1.CNINode{}
-		if err := mock.Reconciler.Client.Get(context.Background(), key, current); err != nil {
-			return err
-		}
-		current.Finalizers = nil
-		if err := mock.Reconciler.Client.Update(context.Background(), current); err != nil {
-			return err
-		}
-		return client.IgnoreNotFound(mock.Reconciler.Client.Delete(context.Background(), current))
-	}
-
-	result, err := mock.Reconciler.Reconcile(context.Background(), reconcileRequest)
+	ctx := context.Background()
+	result, err := mock.Reconciler.Reconcile(ctx, reconcileRequest)
 	assert.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, result)
+	assert.Positive(t, result.RequeueAfter)
+	cniNode.Finalizers = nil
+	assert.NoError(t, mock.Reconciler.Client.Update(ctx, cniNode))
+	assert.NoError(t, mock.Reconciler.Delete(ctx, node))
+	node.UID = "next-owner"
+	node.ResourceVersion = ""
+	assert.NoError(t, mock.Reconciler.Create(ctx, node))
+	_, err = mock.Reconciler.Reconcile(ctx, reconcileRequest)
+	assert.NoError(t, err)
 
 	actual := &v1alpha1.CNINode{}
 	assert.NoError(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, actual))
+	assert.Equal(t, node.UID, actual.OwnerReferences[0].UID)
 	assert.Equal(t, []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}, actual.Spec.Features)
 }
 

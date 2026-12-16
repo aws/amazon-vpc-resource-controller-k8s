@@ -15,6 +15,7 @@ package k8s
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -59,8 +60,12 @@ func (m *defaultFinalizerManager) AddFinalizers(ctx context.Context, obj client.
 }
 
 func (m *defaultFinalizerManager) RemoveFinalizers(ctx context.Context, obj client.Object, finalizers ...string) error {
+	uid := obj.GetUID()
 	if err := m.k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
 		return err
+	}
+	if obj.GetUID() != uid {
+		return fmt.Errorf("object %s was replaced during finalization", obj.GetName())
 	}
 
 	oldObj := obj.DeepCopyObject().(client.Object)
