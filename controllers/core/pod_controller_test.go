@@ -416,3 +416,16 @@ func TestUpdateResourceName_WinPDFeatureOFF(t *testing.T) {
 	// since Windows PD feature flag is off, resource name remains ResourceNameIPAddress for secondary IP mode
 	assert.Equal(t, config.ResourceNameIPAddress, resourceName)
 }
+
+func TestPodDeleteAfterUnmanagedNodeReplacement(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mock := NewMock(ctrl, mockPod)
+	mock.MockNodeManager.EXPECT().GetNode(mockNodeName).Return(mock.MockNode, true)
+	mock.MockNode.EXPECT().IsManaged().Return(false)
+	mock.MockResourceManager.EXPECT().GetResourceHandler(config.ResourceNamePodENI).Return(mock.MockHandler, true)
+	mock.MockHandler.EXPECT().HandleDelete(mockPod).Return(reconcile.Result{}, nil)
+
+	result, err := mock.PodReconciler.Reconcile(custom.Request{DeletedObject: mockPod})
+	assert.NoError(t, err)
+	assert.Empty(t, result)
+}

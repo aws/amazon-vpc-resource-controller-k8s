@@ -78,6 +78,7 @@ func getMockPodAPIWithClient() (PodClientAPIWrapper, client.Client) {
 
 	runningPod = podTemplate.DeepCopy()
 	runningPod.Name = podName
+	runningPod.ResourceVersion = "17"
 	runningPod.Status.Phase = v1.PodRunning
 
 	completedPod = podTemplate.DeepCopy()
@@ -205,4 +206,32 @@ func TestPodAPI_GetPod_NotExists(t *testing.T) {
 
 	_, err := podAPI.GetPod(podNamespace, "not-exist")
 	assert.NotNil(t, err)
+}
+
+func TestAnnotatePodWithStaleInformer(t *testing.T) {
+	for _, uid := range []types.UID{podUid, "replacement"} {
+		t.Run(string(uid), func(t *testing.T) {
+			converter := PodConverter{}
+			store := cache.NewIndexer(converter.Indexer, NodeNameIndexer())
+			cached := podTemplate.DeepCopy()
+			cached.Name, cached.ResourceVersion = podName, "17"
+			assert.NoError(t, store.Add(converter.StripDownPod(cached)))
+			current := cached.DeepCopy()
+			current.UID, current.ResourceVersion = uid, "18"
+			server := fakeClient.NewClientBuilder().WithObjects(current).Build()
+			podAPI := NewPodAPIWrapper(store, server, fakeClientSet.NewSimpleClientset(current).CoreV1())
+
+			err := podAPI.AnnotatePod(podNamespace, podName, podUid, newAnnotation, newAnnotationValue)
+			assert.NoError(t, server.Get(t.Context(), client.ObjectKeyFromObject(current), current))
+			assert.Equal(t, oldAnnotation, current.Annotations[oldAnnotation])
+			if uid == podUid {
+				assert.NoError(t, err)
+				assert.Equal(t, newAnnotationValue, current.Annotations[newAnnotation])
+			} else {
+				assert.Error(t, err)
+				assert.Equal(t, uid, current.UID)
+				assert.NotContains(t, current.Annotations, newAnnotation)
+			}
+		})
+	}
 }

@@ -150,11 +150,10 @@ func (p *podClientAPIWrapper) AnnotatePod(podNamespace string, podName string, u
 	annotatePodRequestCallCount.WithLabelValues(key).Inc()
 	ctx := context.Background()
 
+	getPod := p.GetPod
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		// Get the latest copy of the pod from cache
-		var pod *v1.Pod
-		var err error
-		if pod, err = p.GetPod(podNamespace, podName); err != nil {
+		pod, err := getPod(podNamespace, podName)
+		if err != nil {
 			return err
 		}
 		// Prevent conditions where the Pod with same namespace/name is
@@ -164,9 +163,16 @@ func (p *podClientAPIWrapper) AnnotatePod(podNamespace string, podName string, u
 				"intended for Pod with UID %s", pod.UID, uid)
 		}
 		newPod := pod.DeepCopy()
+		if newPod.Annotations == nil {
+			newPod.Annotations = make(map[string]string)
+		}
 		newPod.Annotations[key] = val
 
-		return p.client.Patch(ctx, newPod, client.MergeFrom(pod))
+		// Bind the patch to the version whose UID we checked. On conflict bypass the stale informer.
+		getPod = func(namespace, name string) (*v1.Pod, error) {
+			return p.GetPodFromAPIServer(ctx, namespace, name)
+		}
+		return p.client.Patch(ctx, newPod, client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{}))
 	})
 
 	if err != nil {
