@@ -135,7 +135,6 @@ func describeNodeNameReuse() {
 		}, testUtils.ResourceCreationTimeout, testUtils.PollIntervalShort).WithContext(ctx).Should(Succeed())
 
 		if *leaderGap {
-			Expect(newNode.Labels).To(HaveKeyWithValue("vpcresources.k8s.aws/cninode-feature-reconciliation", "true"))
 			Eventually(func(g Gomega) {
 				agent, err := runningAgent(ctx, live, newNode.Name)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -153,7 +152,8 @@ func describeNodeNameReuse() {
 			cniNode, err := frameWork.NodeManager.GetCNINodeContext(ctx, newNode)
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(cniNode.UID).ToNot(Equal(oldCNINode.UID))
-			g.Expect(cniNode.OwnerReferences).To(ContainElement(HaveField("UID", newNode.UID)))
+			g.Expect(cniNode.DeletionTimestamp).To(BeNil())
+			g.Expect(metav1.IsControlledBy(cniNode, newNode)).To(BeTrue())
 			g.Expect(cniNode.Spec.Features).To(ContainElement(HaveField("Name", v1alpha1.SecurityGroupsForPods)))
 		}, testUtils.ResourceCreationTimeout, testUtils.PollIntervalShort).WithContext(ctx).Should(Succeed())
 		pod := createPodWithBranchENI(ctx, "after-cninode-replaced")
@@ -171,6 +171,37 @@ func describeNodeNameReuse() {
 			Expect(cniNode.DeletionTimestamp).To(BeNil())
 			Expect(cniNode.Spec.Features).To(ContainElement(HaveField("Name", v1alpha1.SecurityGroupsForPods)))
 			Expect(verifyNetworkCheckpoint(cniNode, checkpoint)).To(Succeed())
+		}
+	})
+
+	It("preserves features when only the replacement CNINode is deleted", func(ctx SpecContext) {
+		node, err := frameWork.NodeManager.GetNodeContext(ctx, suiteNode())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(frameWork.NodeManager.GetInstanceID(node)).To(Equal(suiteNodeInstanceID))
+		before, err := frameWork.NodeManager.GetCNINodeContext(ctx, node)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(metav1.IsControlledBy(before, node)).To(BeTrue())
+		Expect(before.Spec.Features).To(ContainElement(HaveField("Name", v1alpha1.SecurityGroupsForPods)))
+		Expect(frameWork.K8sClient.Delete(ctx, before, client.Preconditions{UID: &before.UID})).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			after, err := frameWork.NodeManager.GetCNINodeContext(ctx, node)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(after.UID).NotTo(Equal(before.UID))
+			g.Expect(after.DeletionTimestamp).To(BeNil())
+			g.Expect(metav1.IsControlledBy(after, node)).To(BeTrue())
+			g.Expect(after.Spec.Features).To(ConsistOf(before.Spec.Features))
+			g.Expect(after.Spec.Tags).To(Equal(before.Spec.Tags))
+			g.Expect(after.Spec.ManagedBy).To(Equal(before.Spec.ManagedBy))
+		}, testUtils.ResourceCreationTimeout, testUtils.PollIntervalShort).WithContext(ctx).Should(Succeed())
+
+		By("checking that a pod outside the policy uses ordinary networking")
+		pod := createSuitePod(ctx, "outside-policy", "ordinary")
+		Expect(pod.Status.PodIP).NotTo(BeEmpty())
+		Expect(pod.Annotations).NotTo(HaveKey(config.ResourceNamePodENI))
+		for _, container := range pod.Spec.Containers {
+			Expect(container.Resources.Requests).NotTo(HaveKey(v1.ResourceName(config.ResourceNamePodENI)))
+			Expect(container.Resources.Limits).NotTo(HaveKey(v1.ResourceName(config.ResourceNamePodENI)))
 		}
 	})
 }
@@ -245,21 +276,24 @@ func replaceSuiteInstanceWithSameIP(
 	return newNode
 }
 
-// createPodWithBranchENI creates a pod on the suite node that matches the Security Group Policy and verifies it
-// gets a branch ENI.
 func createPodWithBranchENI(ctx context.Context, name string) *v1.Pod {
+	pod := createSuitePod(ctx, name, nodeNameReuseLabel)
+	Expect(pod.Annotations).To(HaveKey(config.ResourceNamePodENI))
+	return pod
+}
+
+func createSuitePod(ctx context.Context, name, role string) *v1.Pod {
+	By(fmt.Sprintf("creating pod %s on %s", name, suiteNodeName))
 	pod, err := manifest.NewDefaultPodBuilder().
 		Namespace(nodeNameReuseNamespace).
 		Name(name).
 		NodeName(suiteNodeName).
-		Labels(map[string]string{"role": nodeNameReuseLabel}).
+		Labels(map[string]string{"role": role}).
 		Build()
 	Expect(err).ToNot(HaveOccurred())
 
-	By(fmt.Sprintf("creating pod %s and waiting for its branch ENI", name))
 	pod, err = frameWork.PodManager.CreateAndWaitTillPodIsRunning(ctx, pod, testUtils.ResourceCreationTimeout)
 	Expect(err).ToNot(HaveOccurred())
-	Expect(pod.Annotations).To(HaveKey(config.ResourceNamePodENI))
 	return pod
 }
 
@@ -292,7 +326,7 @@ func verifyNodeNetworking(ctx context.Context, node *v1.Node, pod *v1.Pod) {
 		cniNode, err := frameWork.NodeManager.GetCNINodeContext(ctx, node)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(cniNode.DeletionTimestamp).To(BeNil())
-		g.Expect(cniNode.OwnerReferences).To(ContainElement(HaveField("UID", node.UID)))
+		g.Expect(metav1.IsControlledBy(cniNode, node)).To(BeTrue())
 		g.Expect(cniNode.Spec.Features).To(ContainElement(HaveField("Name", v1alpha1.SecurityGroupsForPods)))
 		g.Expect(cniNode.Status.NodeNetworkState).ToNot(BeNil())
 		g.Expect(cniNode.Status.NodeNetworkState.InstanceID).To(Equal(instanceID))

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# See cninode-reuse.md. This test launches and terminates real EC2 instances.
+# See TEST_GUIDE.md in the repository root. This test launches and terminates real EC2 instances.
 set -euo pipefail
 
 die() { echo "$*" >&2; exit 1; }
@@ -47,6 +47,7 @@ kubectl -n kube-system get ds aws-node -o json | jq -e '
   any(.spec.template.spec.containers[]; .name == "aws-node" and
     any(.env[]; .name == "ENABLE_POD_ENI" and .value == "true"))' >/dev/null ||
   die "Enable Security Groups for Pods before running"
+kubectl auth can-i delete cninodes.vpcresources.k8s.aws
 if [[ $gap == true ]]; then
   [[ $(jq -r '.kubernetesNetworkConfig.ipFamily' <<<"$cluster") == ipv6 ]] || die "Leader gap requires IPv6"
   kubectl -n kube-system get lease cp-vpc-resource-controller -o json |
@@ -68,9 +69,9 @@ CGO_ENABLED=0 go test -p 2 -count=1 -timeout=50m -v -run '^TestCNINode$' ./test/
   -cninode-asg-name="$CNINODE_ASG_NAME" -cninode-expected-asg-arn="$arn" \
   -cninode-ipv6-leader-gap="$gap"
 
-# BeforeAll can skip both specs on an unsupported host naming scheme or launch template.
 jq -e 'length == 1 and .[0].SuiteSucceeded and (.[0].SuiteConfig.DryRun != true) and
   ([.[0].SpecReports[] | select(.LeafNodeType == "It" and .State == "passed" and .RunTime > 0) | .LeafNodeText] |
     sort == ["keeps the trunk of the new instance inside the old instance\u0027s delete window",
-             "moves to the new node a CNINode that is still being deleted"])' "$tmp/report.json" >/dev/null ||
-  die "Both CNINode reuse specs must run and pass"
+             "moves to the new node a CNINode that is still being deleted",
+             "preserves features when only the replacement CNINode is deleted"])' "$tmp/report.json" >/dev/null ||
+  die "All three CNINode specs must run and pass"
