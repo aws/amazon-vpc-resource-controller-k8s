@@ -70,17 +70,17 @@ func (mr *MockK8sWrapperMockRecorder) AddLabelToManageNode(arg0, arg1, arg2 inte
 }
 
 // AdvertiseCapacityIfNotSet mocks base method.
-func (m *MockK8sWrapper) AdvertiseCapacityIfNotSet(arg0, arg1 string, arg2 int) error {
+func (m *MockK8sWrapper) AdvertiseCapacityIfNotSet(arg0, arg1, arg2 string, arg3 int) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AdvertiseCapacityIfNotSet", arg0, arg1, arg2)
+	ret := m.ctrl.Call(m, "AdvertiseCapacityIfNotSet", arg0, arg1, arg2, arg3)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // AdvertiseCapacityIfNotSet indicates an expected call of AdvertiseCapacityIfNotSet.
-func (mr *MockK8sWrapperMockRecorder) AdvertiseCapacityIfNotSet(arg0, arg1, arg2 interface{}) *gomock.Call {
+func (mr *MockK8sWrapperMockRecorder) AdvertiseCapacityIfNotSet(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AdvertiseCapacityIfNotSet", reflect.TypeOf((*MockK8sWrapper)(nil).AdvertiseCapacityIfNotSet), arg0, arg1, arg2)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AdvertiseCapacityIfNotSet", reflect.TypeOf((*MockK8sWrapper)(nil).AdvertiseCapacityIfNotSet), arg0, arg1, arg2, arg3)
 }
 
 // BroadcastEvent mocks base method.
@@ -96,17 +96,17 @@ func (mr *MockK8sWrapperMockRecorder) BroadcastEvent(arg0, arg1, arg2, arg3 inte
 }
 
 // ClearCNINodeCheckpoint mocks base method.
-func (m *MockK8sWrapper) ClearCNINodeCheckpoint(arg0 string) error {
+func (m *MockK8sWrapper) ClearCNINodeCheckpoint(arg0, arg1 string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ClearCNINodeCheckpoint", arg0)
+	ret := m.ctrl.Call(m, "ClearCNINodeCheckpoint", arg0, arg1)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // ClearCNINodeCheckpoint indicates an expected call of ClearCNINodeCheckpoint.
-func (mr *MockK8sWrapperMockRecorder) ClearCNINodeCheckpoint(arg0 interface{}) *gomock.Call {
+func (mr *MockK8sWrapperMockRecorder) ClearCNINodeCheckpoint(arg0, arg1 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClearCNINodeCheckpoint", reflect.TypeOf((*MockK8sWrapper)(nil).ClearCNINodeCheckpoint), arg0)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClearCNINodeCheckpoint", reflect.TypeOf((*MockK8sWrapper)(nil).ClearCNINodeCheckpoint), arg0, arg1)
 }
 
 // DeleteCNINode mocks base method.

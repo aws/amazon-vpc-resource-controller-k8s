@@ -249,7 +249,7 @@ func (p *ipv4PrefixProvider) UpdateResourceCapacity(instance ec2.EC2Instance) er
 	capacity := resourceProviderAndPool.capacity
 
 	// Advertise capacity of private IPv4 addresses deconstructed from prefixes
-	err := p.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instanceName, config.ResourceNameIPAddress, capacity)
+	err := p.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instanceName, instance.InstanceID(), config.ResourceNameIPAddress, capacity)
 	if err != nil {
 		return err
 	}

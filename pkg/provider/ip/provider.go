@@ -255,7 +255,7 @@ func (p *ipv4Provider) UpdateResourceCapacity(instance ec2.EC2Instance) error {
 
 	capacity := resourceProviderAndPool.capacity
 
-	err = p.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instance.Name(), config.ResourceNameIPAddress, capacity)
+	err = p.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instance.Name(), instance.InstanceID(), config.ResourceNameIPAddress, capacity)
 	if err != nil {
 		return err
 	}

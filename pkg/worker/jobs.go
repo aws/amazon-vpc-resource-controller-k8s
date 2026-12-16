@@ -102,10 +102,11 @@ func NewOnDemandDeleteNodeJob(nodeName string, instanceID string) OnDemandJob {
 }
 
 // NewOnDemandClearCheckpointJob returns a job that clears the CNINode checkpoint of a node no longer managed
-func NewOnDemandClearCheckpointJob(nodeName string) OnDemandJob {
+func NewOnDemandClearCheckpointJob(nodeName, instanceID string) OnDemandJob {
 	return OnDemandJob{
-		Operation: OperationClearCheckpoint,
-		NodeName:  nodeName,
+		Operation:  OperationClearCheckpoint,
+		InstanceID: instanceID,
+		NodeName:   nodeName,
 	}
 }
 

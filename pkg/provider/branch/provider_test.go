@@ -354,7 +354,7 @@ func TestBranchENIProvider_FallbackAfterDeleteNodeKeepsCheckpointCleared(t *test
 	provider.trunkENICache["i-0deleted"] = fakeTrunk
 
 	mockPodAPI.EXPECT().GetRunningPodsOnNode(NodeName).Return(nil, nil)
-	mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(nil)
+	mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, "i-0deleted").Return(nil)
 	fakeTrunk.EXPECT().InstanceID().Return("i-0deleted").AnyTimes()
 	fakeTrunk.EXPECT().NeedsPreparation().Return(false).AnyTimes()
 	fakeTrunk.EXPECT().PrepareForAllocation(gomock.Any()).
@@ -420,9 +420,9 @@ func TestBranchENIProvider_DeleteNodeClearsTheCheckpoint(t *testing.T) {
 			fakeTrunk.EXPECT().InstanceID().Return("i-0deleted").AnyTimes()
 			fakeTrunk.EXPECT().NeedsPreparation().Return(false).AnyTimes()
 			provider.trunkENICache["i-0deleted"] = fakeTrunk
-			mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(test.clearErr)
+			mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, "i-0deleted").Return(test.clearErr)
 			if test.wantRetry {
-				mockWorker.EXPECT().SubmitJobAfter(worker.NewOnDemandClearCheckpointJob(NodeName), checkpointClearRetryPeriod)
+				mockWorker.EXPECT().SubmitJobAfter(worker.NewOnDemandClearCheckpointJob(NodeName, "i-0deleted"), checkpointClearRetryPeriod)
 			}
 			failuresBefore := checkpointPersistErrorCount(t)
 
@@ -457,7 +457,7 @@ func TestBranchENIProvider_DeleteNodeCountsDroppedUnpreparedTrunk(t *testing.T) 
 			fakeTrunk.EXPECT().NeedsPreparation().Return(test.needsPreparation).AnyTimes()
 			fakeTrunk.EXPECT().HasPendingDeletions().Return(test.pendingDeletions).AnyTimes()
 			provider.trunkENICache["i-0deleted"] = fakeTrunk
-			mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(nil)
+			mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, "i-0deleted").Return(nil)
 			counter := unpreparedTrunkDroppedCount
 			before := writePrometheusMetric(t, counter).GetCounter().GetValue()
 
@@ -509,12 +509,12 @@ func TestBranchENIProvider_ClearCheckpointJob(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			provider, mockK8sAPI := getProviderAndMockK8sWrapper(ctrl)
 			if test.managedAgain {
-				provider.trunkENICache[NodeName] = mock_trunk.NewMockTrunkENI(ctrl)
+				provider.trunkENICache["i-0deleted"] = mock_trunk.NewMockTrunkENI(ctrl)
 			} else {
-				mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(test.clearErr)
+				mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, "i-0deleted").Return(test.clearErr)
 			}
 
-			result, err := provider.ProcessAsyncJob(worker.NewOnDemandClearCheckpointJob(NodeName))
+			result, err := provider.ProcessAsyncJob(worker.NewOnDemandClearCheckpointJob(NodeName, "i-0deleted"))
 
 			assert.NoError(t, err)
 			want := k8sCtrl.Result{}
@@ -712,7 +712,8 @@ func TestBranchENIProvider_GetResourceCapacity(t *testing.T) {
 
 	mockInstance.EXPECT().Type().Return(supportedInstanceType)
 	mockInstance.EXPECT().Name().Return(NodeName)
-	mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(NodeName, config.ResourceNamePodENI,
+	mockInstance.EXPECT().InstanceID().Return("i-current")
+	mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(NodeName, "i-current", config.ResourceNamePodENI,
 		vpc.Limits[supportedInstanceType].BranchInterface)
 
 	err := provider.UpdateResourceCapacity(mockInstance)
@@ -1317,7 +1318,7 @@ func TestBranchENIProvider_NodeNameReusedInsideDeleteWindow(t *testing.T) {
 	var deleteJob interface{}
 	mockWorker.EXPECT().SubmitJobAfter(gomock.Any(), NodeDeleteRequeueRequestDelay).
 		Do(func(job interface{}, _ time.Duration) { deleteJob = job })
-	mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(nil).AnyTimes()
+	mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, "i-0old").Return(nil)
 
 	assert.NoError(t, provider.DeInitResource(oldInstance))
 	assert.NoError(t, provider.InitResource(newInstance))

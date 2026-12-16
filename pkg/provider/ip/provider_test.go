@@ -362,7 +362,8 @@ func TestIPv4Provider_UpdateResourceCapacity_FromFromPDToIP(t *testing.T) {
 	mockInstance.EXPECT().Name().Return(nodeName).Times(3)
 	mockInstance.EXPECT().Type().Return(instanceType).Times(2)
 	mockInstance.EXPECT().Os().Return(config.OSWindows)
-	mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(nodeName, config.ResourceNameIPAddress, 14).Return(nil)
+	mockInstance.EXPECT().InstanceID().Return("i-current")
+	mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(nodeName, "i-current", config.ResourceNameIPAddress, 14).Return(nil)
 
 	err := ipv4Provider.UpdateResourceCapacity(mockInstance)
 	assert.NoError(t, err)
@@ -429,7 +430,8 @@ func TestIPv4Provider_UpdateResourceCapacity_FromFromIPToPD_NonNitro(t *testing.
 	mockInstance.EXPECT().Name().Return(nodeName).Times(4)
 	mockInstance.EXPECT().Type().Return(nonNitroInstanceType).Times(3)
 	mockInstance.EXPECT().Os().Return(config.OSWindows)
-	mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(nodeName, config.ResourceNameIPAddress, 14).Return(nil)
+	mockInstance.EXPECT().InstanceID().Return("i-current")
+	mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(nodeName, "i-current", config.ResourceNameIPAddress, 14).Return(nil)
 
 	err := ipv4Provider.UpdateResourceCapacity(mockInstance)
 	assert.NoError(t, err)
@@ -490,7 +492,8 @@ func TestIPv4Provider_UpdateResourceCapacity_FromIPToIP(t *testing.T) {
 	mockInstance.EXPECT().Name().Return(nodeName).Times(3)
 	mockInstance.EXPECT().Type().Return(instanceType).Times(2)
 	mockInstance.EXPECT().Os().Return(config.OSWindows)
-	mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(nodeName, config.ResourceNameIPAddress, 14).Return(nil)
+	mockInstance.EXPECT().InstanceID().Return("i-current")
+	mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(nodeName, "i-current", config.ResourceNameIPAddress, 14).Return(nil)
 
 	err := ipv4Provider.UpdateResourceCapacity(mockInstance)
 	assert.NoError(t, err)

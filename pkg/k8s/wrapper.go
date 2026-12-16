@@ -15,6 +15,7 @@ package k8s
 
 import (
 	"context"
+	"path"
 	"reflect"
 	"strconv"
 
@@ -72,7 +73,7 @@ func prometheusRegister() {
 type K8sWrapper interface {
 	GetDaemonSet(namespace, name string) (*appv1.DaemonSet, error)
 	GetNode(nodeName string) (*v1.Node, error)
-	AdvertiseCapacityIfNotSet(nodeName string, resourceName string, capacity int) error
+	AdvertiseCapacityIfNotSet(nodeName, instanceID, resourceName string, capacity int) error
 	GetENIConfig(eniConfigName string) (*v1alpha1.ENIConfig, error)
 	GetDeployment(namespace string, name string) (*appv1.Deployment, error)
 	BroadcastEvent(obj runtime.Object, reason string, message string, eventType string)
@@ -84,7 +85,7 @@ type K8sWrapper interface {
 	ListCNINodes() ([]*rcv1alpha1.CNINode, error)
 	PatchCNINode(oldCNINode, newCNINode *rcv1alpha1.CNINode) error
 	PatchCNINodeCheckpoint(nodeName string, state rcv1alpha1.NodeNetworkState, trunkENIID string) error
-	ClearCNINodeCheckpoint(nodeName string) error
+	ClearCNINodeCheckpoint(nodeName, instanceID string) error
 	DeleteCNINode(cniNode *rcv1alpha1.CNINode) error
 }
 
@@ -160,7 +161,7 @@ func (k *k8sWrapper) BroadcastEvent(object runtime.Object, reason string, messag
 }
 
 // AdvertiseCapacity advertises the resource capacity for the given resource
-func (k *k8sWrapper) AdvertiseCapacityIfNotSet(nodeName string, resourceName string, capacity int) error {
+func (k *k8sWrapper) AdvertiseCapacityIfNotSet(nodeName, instanceID, resourceName string, capacity int) error {
 
 	request := types.NamespacedName{
 		Name: nodeName,
@@ -170,6 +171,10 @@ func (k *k8sWrapper) AdvertiseCapacityIfNotSet(nodeName string, resourceName str
 		node := &v1.Node{}
 		if err := k.cacheClient.Get(k.context, request, node); err != nil {
 			return err
+		}
+
+		if instanceID == "" || path.Base(node.Spec.ProviderID) != instanceID {
+			return nil
 		}
 
 		// in case if the node is returned without initialized Capacity map for any reason
@@ -195,7 +200,7 @@ func (k *k8sWrapper) AdvertiseCapacityIfNotSet(nodeName string, resourceName str
 		newNode := node.DeepCopy()
 		newNode.Status.Capacity[v1.ResourceName(resourceName)] = resource.MustParse(strconv.Itoa(capacity))
 
-		return k.cacheClient.Status().Patch(k.context, newNode, client.MergeFrom(node))
+		return k.cacheClient.Status().Patch(k.context, newNode, client.MergeFromWithOptions(node, client.MergeFromWithOptimisticLock{}))
 	})
 
 	if err != nil {
@@ -268,28 +273,44 @@ func (k *k8sWrapper) PatchCNINodeCheckpoint(
 	state rcv1alpha1.NodeNetworkState,
 	trunkENIID string,
 ) error {
-	return k.patchCNINodeStatus(nodeName, func(cniNode *rcv1alpha1.CNINode) {
+	return k.patchCNINodeStatus(nodeName, func(cniNode *rcv1alpha1.CNINode) error {
+		node, err := k.GetNode(nodeName)
+		if err != nil {
+			return err
+		}
+		if state.InstanceID == "" || path.Base(node.Spec.ProviderID) != state.InstanceID || !cniNode.DeletionTimestamp.IsZero() {
+			return nil
+		}
+		for _, owner := range cniNode.OwnerReferences {
+			if owner.Kind == "Node" && owner.UID != node.UID {
+				return nil
+			}
+		}
 		cniNode.Status.NodeNetworkState = state.DeepCopy()
 		if cniNode.Status.TrunkInterface == nil {
 			cniNode.Status.TrunkInterface = &rcv1alpha1.TrunkInterface{}
 		}
 		cniNode.Status.TrunkInterface.ID = trunkENIID
+		return nil
 	})
 }
 
 // ClearCNINodeCheckpoint drops the network state, so the next node init reads EC2 instead of restoring it.
-func (k *k8sWrapper) ClearCNINodeCheckpoint(nodeName string) error {
+func (k *k8sWrapper) ClearCNINodeCheckpoint(nodeName, instanceID string) error {
 	// A deleted node's CNINode is usually gone already; skip the NotFound retries of the shared write path.
 	err := k.cacheClient.Get(k.context, types.NamespacedName{Name: nodeName}, &rcv1alpha1.CNINode{})
 	if errors.IsNotFound(err) {
 		return nil
 	}
-	return k.patchCNINodeStatus(nodeName, func(cniNode *rcv1alpha1.CNINode) {
-		cniNode.Status.NodeNetworkState = nil
+	return k.patchCNINodeStatus(nodeName, func(cniNode *rcv1alpha1.CNINode) error {
+		if state := cniNode.Status.NodeNetworkState; state != nil && instanceID != "" && state.InstanceID == instanceID {
+			cniNode.Status.NodeNetworkState = nil
+		}
+		return nil
 	})
 }
 
-func (k *k8sWrapper) patchCNINodeStatus(nodeName string, mutate func(*rcv1alpha1.CNINode)) error {
+func (k *k8sWrapper) patchCNINodeStatus(nodeName string, mutate func(*rcv1alpha1.CNINode) error) error {
 	useAPIReader := false
 	return retry.OnError(retry.DefaultBackoff, shouldRetryCNINodeStatusUpdate, func() error {
 		current := &rcv1alpha1.CNINode{}
@@ -314,7 +335,9 @@ func (k *k8sWrapper) patchCNINodeStatus(nodeName string, mutate func(*rcv1alpha1
 		}
 
 		modified := current.DeepCopy()
-		mutate(modified)
+		if err := mutate(modified); err != nil {
+			return err
+		}
 
 		if reflect.DeepEqual(current.Status, modified.Status) {
 			return nil

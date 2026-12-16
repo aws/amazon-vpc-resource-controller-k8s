@@ -334,7 +334,7 @@ func TestNode_InitResources_ColdInitsAfterTheCheckpointIsCleared(t *testing.T) {
 		WithRuntimeObjects(cniNode).
 		Build()
 	k8sAPI := k8s.NewK8sWrapper(fakeK8sClient, fakeK8sClient, fakeClientSet.NewSimpleClientset().CoreV1(), context.Background())
-	assert.NoError(t, k8sAPI.ClearCNINodeCheckpoint(nodeName))
+	assert.NoError(t, k8sAPI.ClearCNINodeCheckpoint(nodeName, instanceID))
 
 	mock := NewMock(ctrl, 1)
 	mock.NodeWithMock.k8sAPI = k8sAPI

@@ -427,7 +427,7 @@ func testDrainedRestoredNode(t *testing.T) {
 		k8sAPI.EXPECT().BroadcastEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 		k8sAPI.EXPECT().PatchCNINodeCheckpoint(NodeName, gomock.Any(), restoredTrunkENIID).Return(nil).AnyTimes()
 		// DeleteNode clears the checkpoint, so the node cold-inits if it is ever managed again.
-		k8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName).Return(nil)
+		k8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, restoredInstanceID).Return(nil)
 		workerPool.EXPECT().SubmitJob(gomock.Any()).AnyTimes()
 		workerPool.EXPECT().SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(NodeName, restoredInstanceID), NodeDeleteRequeueRequestDelay)
 		conditions.EXPECT().GetPodDataStoreSyncStatus().Return(true).AnyTimes()

@@ -319,7 +319,7 @@ func (b *branchENIProvider) ProcessAsyncJob(job interface{}) (ctrl.Result, error
 	case worker.OperationDeleteNode:
 		return b.DeleteNode(onDemandJob.NodeName, onDemandJob.InstanceID)
 	case worker.OperationClearCheckpoint:
-		return b.clearCheckpoint(onDemandJob.NodeName)
+		return b.clearCheckpoint(onDemandJob.NodeName, onDemandJob.InstanceID)
 	}
 
 	return ctrl.Result{}, fmt.Errorf("unsupported operation type")
@@ -353,8 +353,8 @@ func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string) (ctrl
 	}
 	b.removeTrunkFromCache(nodeName, trunkENI)
 	// Preparation persists only while its trunk is cached; a re-managed node must cold-init, as no sweep covers it.
-	if result, _ := b.clearCheckpoint(nodeName); result.Requeue {
-		b.workerPool.SubmitJobAfter(worker.NewOnDemandClearCheckpointJob(nodeName), result.RequeueAfter)
+	if result, _ := b.clearCheckpoint(nodeName, instanceID); result.Requeue {
+		b.workerPool.SubmitJobAfter(worker.NewOnDemandClearCheckpointJob(nodeName, instanceID), result.RequeueAfter)
 	}
 
 	b.log.Info("de-initialized resource provider successfully", "nodeName", nodeName)
@@ -364,11 +364,14 @@ func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string) (ctrl
 
 // clearCheckpoint drops a removed node's CNINode network state so a node managed again cold-inits, and asks to be
 // retried while the clear fails. It stops once the node is managed again, as that node wrote a fresh checkpoint.
-func (b *branchENIProvider) clearCheckpoint(nodeName string) (ctrl.Result, error) {
-	if _, managed := b.getTrunkFromCache(nodeName); managed {
+func (b *branchENIProvider) clearCheckpoint(nodeName, instanceID string) (ctrl.Result, error) {
+	if instanceID == "" {
+		return ctrl.Result{}, ErrMissingInstanceID
+	}
+	if _, managed := b.getTrunkByInstanceID(instanceID); managed {
 		return ctrl.Result{}, nil
 	}
-	if err := b.apiWrapper.K8sAPI.ClearCNINodeCheckpoint(nodeName); err != nil && !apierrors.IsNotFound(err) {
+	if err := b.apiWrapper.K8sAPI.ClearCNINodeCheckpoint(nodeName, instanceID); err != nil && !apierrors.IsNotFound(err) {
 		cniNodeCheckpointPersistErrCount.Inc()
 		b.log.Error(err, "failed to clear the CNINode checkpoint, will retry", "node", nodeName)
 		return ctrl.Result{RequeueAfter: checkpointClearRetryPeriod, Requeue: true}, nil
@@ -383,7 +386,7 @@ func (b *branchENIProvider) UpdateResourceCapacity(instance ec2.EC2Instance) err
 	capacity := vpc.Limits[instanceType].BranchInterface
 
 	if capacity != 0 {
-		err := b.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instanceName, config.ResourceNamePodENI, capacity)
+		err := b.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instanceName, instance.InstanceID(), config.ResourceNamePodENI, capacity)
 		if err != nil {
 			branchProviderOperationsErrCount.WithLabelValues("advertise_capacity").Inc()
 			return err
