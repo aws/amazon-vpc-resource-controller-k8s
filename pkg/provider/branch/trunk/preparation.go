@@ -63,7 +63,11 @@ func (t *trunkENI) PrepareForAllocation(
 	if err != nil {
 		t.preparationBackoff = min(max(2*t.preparationBackoff, preparationPollPeriod), maxPreparationBackoff)
 		t.nextPreparationAttempt = time.Now().Add(t.preparationBackoff)
-		trunkENIOperationsErrCount.WithLabelValues("recover_branch_state").Inc()
+		// A terminated instance is the node's death, not a recovery error: its ticks until
+		// DeleteNode must not inflate the error series.
+		if !errors.Is(err, ec2.ErrInstanceTerminated) {
+			trunkENIOperationsErrCount.WithLabelValues("recover_branch_state").Inc()
+		}
 		return nil, &PreparationDeferred{After: t.preparationBackoff, Err: err}
 	}
 	t.preparationBackoff = 0
@@ -73,9 +77,18 @@ func (t *trunkENI) PrepareForAllocation(
 	return instance, nil
 }
 
+// errTrunkInstanceTerminated keeps ec2.ErrInstanceTerminated in the chain so PrepareForAllocation
+// can tell the node's death apart from a recovery error.
+func errTrunkInstanceTerminated(instanceID string) error {
+	return fmt.Errorf("%w: instance %s; waiting for the node deletion to remove the trunk", ec2.ErrInstanceTerminated, instanceID)
+}
+
 func (t *trunkENI) prepareBranchState(
 	listRunningPods func() ([]v1.Pod, error),
 ) (ec2.EC2Instance, error) {
+	if t.instanceTerminated {
+		return nil, errTrunkInstanceTerminated(t.instance.InstanceID())
+	}
 	pods, err := listRunningPods()
 	if err != nil {
 		return nil, fmt.Errorf("listing running pods before branch inventory: %w", err)
@@ -89,16 +102,28 @@ func (t *trunkENI) prepareBranchState(
 			}
 			// Never validate again: after a half-finished reload the rejected checkpoint would pass, and each retry would report it anew.
 			t.checkpointRejected = true
-			trunkENIOperationsErrCount.WithLabelValues("restored_checkpoint_mismatch").Inc()
 			t.log.Error(err, "restored trunk requires cold initialization", "trunk", restoredTrunkENIID)
 		}
 	}
 	if restoredTrunkENIID == "" || t.checkpointRejected {
 		if err := t.instance.LoadDetails(t.ec2ApiHelper); err != nil {
+			// A terminated instance fails the reload (and failed validation before it), but that is
+			// the instance's death, not a bad checkpoint: do not count a mismatch and stop calling
+			// EC2 for this trunk; DeleteNode removes it with the node.
+			if errors.Is(err, ec2.ErrInstanceTerminated) {
+				t.instanceTerminated = true
+				t.log.Info("instance is terminated; waiting for the node deletion to remove the trunk")
+				return nil, errTrunkInstanceTerminated(t.instance.InstanceID())
+			}
 			return nil, fmt.Errorf("loading instance for cold initialization: %w", err)
 		}
 		if err := t.coldInit(pods); err != nil {
 			return nil, fmt.Errorf("cold initializing restored trunk: %w", err)
+		}
+		// Cold init succeeded, so the instance answered and a rejected checkpoint was a real
+		// mismatch. This runs once: a prepared trunk never re-enters preparation.
+		if t.checkpointRejected {
+			trunkENIOperationsErrCount.WithLabelValues("restored_checkpoint_mismatch").Inc()
 		}
 		return t.instance, nil
 	}

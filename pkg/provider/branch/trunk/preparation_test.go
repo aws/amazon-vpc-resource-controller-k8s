@@ -22,11 +22,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	mock_api "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/aws/ec2/api"
 	mock_k8s "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/k8s"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/branch/cooldown"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -337,4 +339,52 @@ func TestRestoredCheckpointMismatchColdInitializes(t *testing.T) {
 			require.Contains(t, errorLines[0], errNeedsColdInit.Error())
 		})
 	}
+}
+
+// A restored trunk whose instance is terminated is not a checkpoint mismatch: validation failure is
+// classified as the instance's death, cold initialization is never attempted, and later preparation
+// attempts stop calling EC2 until DeleteNode removes the trunk.
+func TestRestoredTrunkOfTerminatedInstanceIsNotAMismatch(t *testing.T) {
+	// The two shapes of a dead instance: EC2's tombstone (described without a subnet, the first
+	// hour) and InvalidInstanceID.NotFound (after EC2 forgets the ID).
+	for name, reload := range map[string]func(*mock_api.MockEC2APIHelper){
+		"described without a subnet": func(helper *mock_api.MockEC2APIHelper) {
+			helper.EXPECT().GetInstanceDetails(aws.String(InstanceId)).Return(&ec2types.Instance{
+				State: &ec2types.InstanceState{Name: ec2types.InstanceStateNameTerminated},
+			}, nil)
+		},
+		"InvalidInstanceID.NotFound": func(helper *mock_api.MockEC2APIHelper) {
+			helper.EXPECT().GetInstanceDetails(aws.String(InstanceId)).
+				Return(nil, &smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound", Message: "gone"})
+		},
+	} {
+		t.Run(name, func(t *testing.T) { testTerminatedInstanceIsNotAMismatch(t, reload) })
+	}
+}
+
+func testTerminatedInstanceIsNotAMismatch(t *testing.T, reload func(*mock_api.MockEC2APIHelper)) {
+	controller := gomock.NewController(t)
+	listPods := func() ([]v1.Pod, error) { return nil, nil }
+	trunk, helper, _ := newRestoredTrunk(t, controller, nil)
+	notFound := &smithy.GenericAPIError{Code: "InvalidNetworkInterfaceID.NotFound", Message: "gone"}
+	helper.EXPECT().DescribeNetworkInterfaces(gomock.Any()).Return(nil, notFound)
+	reload(helper)
+	mismatch := trunkENIOperationsErrCount.WithLabelValues("restored_checkpoint_mismatch")
+	recovery := trunkENIOperationsErrCount.WithLabelValues("recover_branch_state")
+	mismatchBefore := writeTrunkMetric(t, mismatch)
+	recoveryBefore := writeTrunkMetric(t, recovery)
+
+	_, err := trunk.PrepareForAllocation(listPods)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "terminated")
+	require.True(t, trunk.NeedsPreparation())
+	require.Equal(t, mismatchBefore, writeTrunkMetric(t, mismatch), "a dead instance must not count as a mismatch")
+
+	// The next attempt must not call EC2 at all (the mocks above expect exactly one call each).
+	trunk.nextPreparationAttempt = time.Now().Add(-time.Second)
+	_, err = trunk.PrepareForAllocation(listPods)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "terminated")
+	require.True(t, trunk.NeedsPreparation())
+	require.Equal(t, recoveryBefore, writeTrunkMetric(t, recovery), "a dead instance's ticks must not count as recovery errors")
 }
