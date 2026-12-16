@@ -356,7 +356,7 @@ func TestPool_ReconcilePool_MaxCapacity(t *testing.T) {
 	job := warmPool.ReconcilePool()
 
 	// no need to reconcile
-	assert.Equal(t, &worker.WarmPoolJob{Operations: worker.OperationReconcileNotRequired}, job)
+	assert.Equal(t, &worker.WarmPoolJob{Pool: warmPool, Operations: worker.OperationReconcileNotRequired}, job)
 }
 
 // TestPool_ReconcilePool_NotRequired tests if the deviation from warm pool is equal to or less than the max deviation
@@ -374,7 +374,7 @@ func TestPool_ReconcilePool_NotRequired(t *testing.T) {
 	// deviation = 2(warmIPTarget) - 2(actual warmpool size + pending create) = 0
 	// 0(deviation) > 0(max deviation) => false,
 	// so no need create right now
-	assert.Equal(t, &worker.WarmPoolJob{Operations: worker.OperationReconcileNotRequired}, job)
+	assert.Equal(t, &worker.WarmPoolJob{Pool: warmPool, Operations: worker.OperationReconcileNotRequired}, job)
 }
 
 // TestPool_ReconcilePool tests job with operation type create is returned when the warm pool deviates form max deviation
@@ -390,7 +390,7 @@ func TestPool_ReconcilePool_Create(t *testing.T) {
 	// deviation = 2(warmIPTarget) - 0(actual warm pool size + pending create) = 0
 	// 2 (deviation) >= 0 (max deviation) => true, so need to create 2 resources
 	// create (deviation)2 resources
-	assert.Equal(t, &worker.WarmPoolJob{Operations: worker.OperationCreate, ResourceCount: 2}, job)
+	assert.Equal(t, &worker.WarmPoolJob{Pool: warmPool, Operations: worker.OperationCreate, ResourceCount: 2}, job)
 	assert.Equal(t, 2, warmPool.pendingCreate)
 }
 
@@ -416,7 +416,7 @@ func TestPool_ReconcilePool_Create_LimitByMaxCapacity(t *testing.T) {
 	// 2 (deviation) >= 0 (max deviation) => true, so need to create 2 resources
 	// 6 resources are already pending creation when the ENI has a capacity of 7
 	// Since the remaining capacity is just 1, so we create 1 resource instead
-	assert.Equal(t, &worker.WarmPoolJob{Operations: worker.OperationCreate, ResourceCount: 1}, job)
+	assert.Equal(t, &worker.WarmPoolJob{Pool: warmPool, Operations: worker.OperationCreate, ResourceCount: 1}, job)
 	assert.Equal(t, 1, warmPool.pendingCreate)
 }
 
@@ -437,7 +437,7 @@ func TestPool_ReconcilePool_Delete_NotRequired(t *testing.T) {
 
 	// deviation = 2(warmIPTarget) - 3(actual warmpool size) = -1,
 	// -1 (deviation) > 1 (max deviation) => false, so no need delete
-	assert.Equal(t, &worker.WarmPoolJob{Operations: worker.OperationReconcileNotRequired}, job)
+	assert.Equal(t, &worker.WarmPoolJob{Pool: warmPool, Operations: worker.OperationReconcileNotRequired}, job)
 	assert.Equal(t, warmPool.pendingDelete, 0)
 }
 
@@ -472,11 +472,12 @@ func TestPool_Reconcile_ReSync(t *testing.T) {
 	warmPool.nodeName = nodeName
 
 	job := warmPool.ReconcilePool()
-	assert.Equal(t, job, worker.NewWarmPoolReSyncJob(nodeName))
+	assert.Equal(t, &worker.WarmPoolJob{Pool: warmPool, Operations: worker.OperationReSyncPool, NodeName: nodeName}, job)
 
 	warmPool.pendingDelete = 1
 	job = warmPool.ReconcilePool()
 	assert.Equal(t, job, &worker.WarmPoolJob{
+		Pool:       warmPool,
 		Operations: worker.OperationReconcileNotRequired,
 	})
 }
@@ -607,7 +608,7 @@ func TestPool_SetToDraining_PD_Pool(t *testing.T) {
 	job := warmPool.SetToDraining()
 
 	// there's only 1 free group grp-7, so the job is deleting 1 prefix and pendingDelete is 16 ips
-	assert.Equal(t, &worker.WarmPoolJob{Operations: worker.OperationDeleted, Resources: []string{"grp-7"}, ResourceCount: 1}, job)
+	assert.Equal(t, &worker.WarmPoolJob{Pool: warmPool, Operations: worker.OperationDeleted, Resources: []string{"grp-7"}, ResourceCount: 1}, job)
 	assert.Equal(t, 16, warmPool.pendingDelete)
 }
 
@@ -628,7 +629,7 @@ func TestPool_SetToActive_SecondaryIP_Pool(t *testing.T) {
 	job := warmPool.SetToActive(newConfig)
 
 	// 3 secondary IP addresses need to be created
-	assert.Equal(t, &worker.WarmPoolJob{Operations: worker.OperationCreate, ResourceCount: 3}, job)
+	assert.Equal(t, &worker.WarmPoolJob{Pool: warmPool, Operations: worker.OperationCreate, ResourceCount: 3}, job)
 	assert.Equal(t, 3, warmPool.pendingCreate)
 }
 
@@ -640,7 +641,7 @@ func TestPool_SetToActive_PD_Pool(t *testing.T) {
 	job := warmPool.SetToActive(newConfig)
 
 	// no warm resource, will allocate 1 prefix to satisfy default warm pool config
-	assert.Equal(t, &worker.WarmPoolJob{Operations: worker.OperationCreate, ResourceCount: 1}, job)
+	assert.Equal(t, &worker.WarmPoolJob{Pool: warmPool, Operations: worker.OperationCreate, ResourceCount: 1}, job)
 	assert.Equal(t, 16, warmPool.pendingCreate)
 }
 

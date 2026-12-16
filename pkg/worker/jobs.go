@@ -110,8 +110,14 @@ func NewOnDemandClearCheckpointJob(nodeName, instanceID string) OnDemandJob {
 	}
 }
 
+// WarmPool identifies the pool that queued a job, even when another pool reuses the node name.
+type WarmPool interface {
+	ReconcilePool() *WarmPoolJob
+}
+
 // WarmPoolJob represents the job for a resource handler for warm pool resources
 type WarmPoolJob struct {
+	Pool WarmPool `json:"-"`
 	// Operation is the type of operation on warm pool
 	Operations Operations
 	// Resources can hold the resource to delete or the created resources
@@ -148,9 +154,10 @@ func NewWarmPoolDeleteJob(nodeName string, resourcesToDelete []string) *WarmPool
 	}
 }
 
-func NewWarmProcessDeleteQueueJob(nodeName string) *WarmPoolJob {
+func NewWarmProcessDeleteQueueJob(nodeName string, pool WarmPool) *WarmPoolJob {
 	return &WarmPoolJob{
 		Operations: OperationProcessDeleteQueue,
 		NodeName:   nodeName,
+		Pool:       pool,
 	}
 }
