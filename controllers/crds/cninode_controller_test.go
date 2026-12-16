@@ -2,7 +2,6 @@ package crds
 
 import (
 	"context"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"testing"
 	"time"
 
@@ -17,7 +16,9 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -407,11 +408,12 @@ func TestCNINodeReconcile_TakesOverLiveCNINodeOfReplacedNode(t *testing.T) {
 	node.Spec.ProviderID = "aws:///us-west-2a/i-current"
 	cniNode := &v1alpha1.CNINode{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            node.Name,
+			Name: node.Name, UID: "cninode-live",
 			OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: node.Name, UID: "uid-replaced"}},
 		},
 		Spec: v1alpha1.CNINodeSpec{
-			Tags: map[string]string{config.NetworkInterfaceNodeIDKey: "i-replaced"},
+			Features: []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}},
+			Tags:     map[string]string{config.NetworkInterfaceNodeIDKey: "i-replaced"},
 		},
 	}
 	mock := NewCNINodeMock(ctrl, node, cniNode)
@@ -423,6 +425,8 @@ func TestCNINodeReconcile_TakesOverLiveCNINodeOfReplacedNode(t *testing.T) {
 	actual := &v1alpha1.CNINode{}
 	assert.NoError(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, actual))
 	assert.Equal(t, node.UID, actual.OwnerReferences[0].UID)
+	assert.Equal(t, cniNode.UID, actual.UID)
+	assert.Equal(t, cniNode.Spec.Features, actual.Spec.Features)
 	assert.Equal(t, "i-current", actual.Spec.Tags[config.NetworkInterfaceNodeIDKey])
 }
 
@@ -547,32 +551,34 @@ func TestSkipCNINodeCreationForTerminatingNode(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(r.Get(context.Background(), reconcileRequest.NamespacedName, &v1alpha1.CNINode{})))
 }
 
-func TestReplacementStartsWithoutPreviousInstanceSettings(t *testing.T) {
-	ctx := context.Background()
+func TestCNINodeReconcile_PreservesSpecDuringRepair(t *testing.T) {
+	ctx := t.Context()
 	node := mockNodeWithLabel.DeepCopy()
-	node.UID = "uid-new"
-	node.Labels["vpcresources.k8s.aws/cninode-feature-reconciliation"] = "true"
-	node.Spec.ProviderID = "aws:///us-west-2a/i-new"
-	old := &v1alpha1.CNINode{
+	node.UID = "uid-current"
+	node.Spec.ProviderID = "aws:///us-west-2a/i-current"
+	original := &v1alpha1.CNINode{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: node.Name, UID: "cninode-old",
-			OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: node.Name, UID: "uid-old"}},
+			Name: node.Name, UID: "cninode-before",
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(node, corev1.SchemeGroupVersion.WithKind("Node"))},
+			Finalizers:      []string{config.NodeTerminationFinalizer},
 		},
 		Spec: v1alpha1.CNINodeSpec{
-			Features: []v1alpha1.Feature{{Name: v1alpha1.CustomNetworking, Value: "old-config"}},
-			Tags:     map[string]string{config.NetworkInterfaceNodeIDKey: "i-old"},
+			Features:  []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}, {Name: v1alpha1.CustomNetworking, Value: "zone-a"}},
+			Tags:      map[string]string{config.VPCCNIClusterNameKey: mockClusterName, "team": "networking"},
+			ManagedBy: v1alpha1.ManagedByVPCResourceController,
 		},
 	}
-	r := &NewCNINodeMock(gomock.NewController(t), node, old).Reconciler
-	r.rememberPendingFeatures(old)
+	r := &NewCNINodeMock(gomock.NewController(t), node, original).Reconciler
+	r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
+	require.NoError(t, r.Delete(ctx, original))
 	_, err := r.Reconcile(ctx, reconcileRequest)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	actual := &v1alpha1.CNINode{}
-	assert.True(t, apierrors.IsNotFound(r.Get(ctx, reconcileRequest.NamespacedName, actual)))
+	require.True(t, apierrors.IsNotFound(r.Get(ctx, reconcileRequest.NamespacedName, actual)))
 	_, err = r.Reconcile(ctx, reconcileRequest)
-	assert.NoError(t, err)
-	assert.NoError(t, r.Get(ctx, reconcileRequest.NamespacedName, actual))
-	assert.Equal(t, node.UID, actual.OwnerReferences[0].UID)
-	assert.Empty(t, actual.Spec.Features)
-	assert.NotContains(t, actual.Spec.Tags, config.NetworkInterfaceNodeIDKey)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, reconcileRequest.NamespacedName, actual))
+	assert.True(t, metav1.IsControlledBy(actual, node))
+	assert.Equal(t, original.Spec, actual.Spec)
+	assert.Empty(t, r.pendingFeaturesFor(node.Name))
 }

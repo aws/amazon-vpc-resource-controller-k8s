@@ -92,8 +92,6 @@ type CNINodeReconciler struct {
 	pendingFeaturesMu  sync.Mutex
 }
 
-const featureReconciliationLabel = "vpcresources.k8s.aws/cninode-feature-reconciliation"
-
 const pendingFeaturesTTL = 5 * time.Minute
 
 type cachedCNINodeState struct {
@@ -162,16 +160,11 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
-	agentPublishesFeatures := node.Labels[featureReconciliationLabel] == "true"
 	if missing {
 		if !nodeFound || !node.DeletionTimestamp.IsZero() {
 			return ctrl.Result{}, nil
 		}
-		var state cachedCNINodeState
-		if !agentPublishesFeatures {
-			state = r.pendingFeaturesFor(req.Name)
-		}
-		err := r.createCNINodeForNode(ctx, node, state)
+		err := r.createCNINodeForNode(ctx, node, r.pendingFeaturesFor(req.Name))
 		if err == errNodeInstanceIDMissing {
 			return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
 		}
@@ -189,10 +182,6 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if cniNode.DeletionTimestamp.IsZero() {
 		if nodeFound && utils.OwnedByReplacedNode(cniNode.OwnerReferences, node) {
-			if agentPublishesFeatures {
-				err := r.Delete(ctx, cniNode, client.Preconditions{UID: &cniNode.UID})
-				return ctrl.Result{}, client.IgnoreNotFound(err)
-			}
 			// Older aws-node versions can publish features just once at startup.
 			takenOver := cniNode.DeepCopy()
 			for i := range takenOver.OwnerReferences {
@@ -271,9 +260,7 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
 		return ctrl.Result{}, err
 	}
-	if !agentPublishesFeatures {
-		r.rememberPendingFeatures(cniNode)
-	}
+	r.rememberPendingFeatures(cniNode)
 	if !nodeFound {
 		return ctrl.Result{}, nil
 	}
