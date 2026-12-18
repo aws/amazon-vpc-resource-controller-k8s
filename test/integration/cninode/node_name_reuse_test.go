@@ -273,6 +273,19 @@ func replaceSuiteInstanceWithSameIP(
 		})
 	Expect(err).ToNot(HaveOccurred(), "node %s did not register for instance %s, last observed: %s",
 		suiteNodeName, newInstanceID, observed)
+
+	// The new kubelet adopts the old instance's aws-node pod when the reused name re-registers before pod
+	// garbage collection notices the deleted Node. Replace it so the new instance runs its own agent.
+	agentPods := &v1.PodList{}
+	Expect(frameWork.K8sClient.List(ctx, agentPods, client.InNamespace("kube-system"),
+		client.MatchingLabels{"k8s-app": "aws-node"})).To(Succeed())
+	for i := range agentPods.Items {
+		pod := &agentPods.Items[i]
+		if pod.Spec.NodeName == suiteNodeName && pod.CreationTimestamp.Before(&newNode.CreationTimestamp) {
+			By(fmt.Sprintf("deleting aws-node pod %s adopted from the old instance", pod.Name))
+			Expect(client.IgnoreNotFound(frameWork.K8sClient.Delete(ctx, pod))).To(Succeed())
+		}
+	}
 	return newNode
 }
 
