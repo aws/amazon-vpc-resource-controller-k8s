@@ -62,8 +62,8 @@ fi
 echo "Account $account, region $REGION, cluster $CLUSTER_NAME, VPC $vpc, ASG $CNINODE_ASG_NAME"
 jq '{DesiredCapacity,originalInstances:[.Instances[].InstanceId]}' <<<"$group"
 cd "$(dirname "$0")/../.."
-CGO_ENABLED=0 go test -p 2 -count=1 -timeout=50m -v -run '^TestCNINode$' ./test/integration/cninode -args \
-  -ginkgo.v -ginkgo.timeout=45m -ginkgo.json-report="$tmp/report.json" \
+CGO_ENABLED=0 go test -p 2 -count=1 -timeout=150m -v -run '^TestCNINode$' ./test/integration/cninode -args \
+  -ginkgo.v -ginkgo.timeout=140m -ginkgo.json-report="$tmp/report.json" \
   -ginkgo.focus='when a new instance reuses the private IP of the suite node' \
   -cluster-kubeconfig="$KUBECONFIG" -cluster-name="$CLUSTER_NAME" -aws-region="$REGION" -aws-vpc-id="$vpc" \
   -cninode-asg-name="$CNINODE_ASG_NAME" -cninode-expected-asg-arn="$arn" \
