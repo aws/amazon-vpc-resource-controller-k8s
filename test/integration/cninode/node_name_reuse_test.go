@@ -95,15 +95,35 @@ func describeNodeNameReuse() {
 	})
 
 	It("keeps the trunk of the new instance inside the old instance's delete window", func(ctx SpecContext) {
+		oldInstanceID := suiteNodeInstanceID
+		survivor := createPodWithBranchENI(ctx, "survivor-fanout")
+
 		newNode := replaceSuiteInstanceWithSameIP(ctx, launchTemplate, true)
+
+		By("deleting the surviving pod, fanning its branch ENI delete out across the trunks under the node name")
+		Expect(client.IgnoreNotFound(frameWork.K8sClient.Delete(ctx, survivor,
+			client.GracePeriodSeconds(0)))).To(Succeed())
 
 		By("waiting past the delayed cleanup of the old instance")
 		time.Sleep(branch.NodeDeleteRequeueRequestDelay + 30*time.Second)
 		pod := createPodWithBranchENI(ctx, "after-delete-window")
 		verifyNodeNetworking(ctx, newNode, pod)
+
+		expectReplacedInstanceENIsCleaned(ctx, oldInstanceID)
+
+		By("verifying the new trunk was untouched by the old instance's cleanup")
+		branchENIs, err := frameWork.PodManager.GetENIDetailsFromPodAnnotation(pod.Annotations)
+		Expect(err).ToNot(HaveOccurred())
+		for _, branchENI := range branchENIs {
+			exists, err := frameWork.EC2Manager.NetworkInterfaceExists(ctx, branchENI.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(exists).To(BeTrue(), "branch ENI %s of pod %s was deleted by the old instance's cleanup",
+				branchENI.ID, pod.Name)
+		}
 	})
 
 	It("moves to the new node a CNINode that is still being deleted", func(ctx SpecContext) {
+		oldInstanceID := suiteNodeInstanceID
 		By("holding the CNINode of the old instance in deletion")
 		oldCNINode, err := frameWork.NodeManager.GetCNINodeContext(ctx, suiteNode())
 		Expect(err).ToNot(HaveOccurred())
@@ -172,6 +192,7 @@ func describeNodeNameReuse() {
 			Expect(cniNode.Spec.Features).To(ContainElement(HaveField("Name", v1alpha1.SecurityGroupsForPods)))
 			Expect(verifyNetworkCheckpoint(cniNode, checkpoint)).To(Succeed())
 		}
+		expectReplacedInstanceENIsCleaned(ctx, oldInstanceID)
 	})
 
 	It("preserves features when only the replacement CNINode is deleted", func(ctx SpecContext) {
@@ -218,8 +239,17 @@ func replaceSuiteInstanceWithSameIP(
 	})
 
 	// Pods bound to the old instance would otherwise be handed to the new kubelet with the same node name.
-	Expect(frameWork.K8sClient.DeleteAllOf(ctx, &v1.Pod{}, client.InNamespace(nodeNameReuseNamespace),
-		client.MatchingLabels{"role": nodeNameReuseLabel}, client.GracePeriodSeconds(0))).To(Succeed())
+	// Pods named survivor-* stay: they exercise the branch ENI delete fan-out across the replacement.
+	pods := &v1.PodList{}
+	Expect(frameWork.K8sClient.List(ctx, pods, client.InNamespace(nodeNameReuseNamespace),
+		client.MatchingLabels{"role": nodeNameReuseLabel})).To(Succeed())
+	for i := range pods.Items {
+		if strings.HasPrefix(pods.Items[i].Name, "survivor") {
+			continue
+		}
+		Expect(client.IgnoreNotFound(frameWork.K8sClient.Delete(ctx, &pods.Items[i],
+			client.GracePeriodSeconds(0)))).To(Succeed())
+	}
 
 	// EC2 releases the private IP anywhere from seconds to minutes after termination. Holding the old Node until the
 	// new instance has the IP starts the controller's delayed cleanup right before the new instance boots, and keeps
@@ -287,6 +317,18 @@ func replaceSuiteInstanceWithSameIP(
 		}
 	}
 	return newNode
+}
+
+// expectReplacedInstanceENIsCleaned polls EC2 until no available ENI is tagged to the replaced instance. The bound
+// is the cluster ENI cleaner period: a dropped unprepared trunk leaves its branch ENIs to that cleaner.
+func expectReplacedInstanceENIsCleaned(ctx context.Context, instanceID string) {
+	By(fmt.Sprintf("waiting for the ENIs of replaced instance %s to be cleaned up", instanceID))
+	Eventually(func(g Gomega) {
+		eniIDs, err := frameWork.EC2Manager.GetAvailableNetworkInterfacesByInstanceTag(ctx,
+			config.NetworkInterfaceNodeIDKey, instanceID)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(eniIDs).To(BeEmpty(), "available ENIs %v still belong to replaced instance %s", eniIDs, instanceID)
+	}, config.ENICleanUpInterval+5*time.Minute, 30*time.Second).WithContext(ctx).Should(Succeed())
 }
 
 func createPodWithBranchENI(ctx context.Context, name string) *v1.Pod {

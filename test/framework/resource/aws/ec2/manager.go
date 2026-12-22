@@ -509,3 +509,42 @@ func (d *Manager) RunInstanceWithPrivateIP(
 	}
 	return instanceID, err
 }
+
+// GetAvailableNetworkInterfacesByInstanceTag returns the IDs of available ENIs in the VPC tagged as belonging
+// to the given instance.
+func (d *Manager) GetAvailableNetworkInterfacesByInstanceTag(
+	ctx context.Context,
+	tagKey string,
+	instanceID string,
+) ([]string, error) {
+	out, err := d.ec2Client.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{
+		Filters: []ec2types.Filter{
+			{Name: aws.String("tag:" + tagKey), Values: []string{instanceID}},
+			{Name: aws.String("status"), Values: []string{string(ec2types.NetworkInterfaceStatusAvailable)}},
+			{Name: aws.String("vpc-id"), Values: []string{d.vpcID}},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var eniIDs []string
+	for _, eni := range out.NetworkInterfaces {
+		eniIDs = append(eniIDs, aws.ToString(eni.NetworkInterfaceId))
+	}
+	return eniIDs, nil
+}
+
+// NetworkInterfaceExists reports whether the ENI still exists.
+func (d *Manager) NetworkInterfaceExists(ctx context.Context, eniID string) (bool, error) {
+	_, err := d.ec2Client.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{
+		NetworkInterfaceIds: []string{eniID},
+	})
+	if err != nil {
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "InvalidNetworkInterfaceID.NotFound" {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
