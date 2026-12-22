@@ -428,7 +428,9 @@ func testDrainedRestoredNode(t *testing.T) {
 		// DeleteNode clears the checkpoint, so the node cold-inits if it is ever managed again.
 		k8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, restoredInstanceID).Return(nil)
 		workerPool.EXPECT().SubmitJob(gomock.Any()).AnyTimes()
-		workerPool.EXPECT().SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(NodeName, restoredInstanceID), NodeDeleteRequeueRequestDelay)
+		var delayedDelete worker.OnDemandJob
+		workerPool.EXPECT().SubmitJobAfter(gomock.Any(), NodeDeleteRequeueRequestDelay).
+			Do(func(job interface{}, _ time.Duration) { delayedDelete = job.(worker.OnDemandJob) })
 		conditions.EXPECT().GetPodDataStoreSyncStatus().Return(true).AnyTimes()
 		// EC2 inventory for any ownership check made before the branch ENIs are deleted.
 		helper.EXPECT().DescribeNetworkInterfaces([]string{restoredPrimaryENIID, restoredTrunkENIID}).
@@ -469,7 +471,7 @@ func testDrainedRestoredNode(t *testing.T) {
 			rate.NewLimiter(rate.Inf, 1),
 		))
 		time.Sleep(NodeDeleteRequeueRequestDelay)
-		result, err := provider.ProcessAsyncJob(worker.NewOnDemandDeleteNodeJob(NodeName, restoredInstanceID))
+		result, err := provider.ProcessAsyncJob(delayedDelete)
 		require.NoError(t, err)
 		require.False(t, result.Requeue)
 		// Run the requeued cleanup job until it stops, as the worker does.
@@ -612,7 +614,7 @@ func TestBranchENIProvider_RestoredNodeCheckWaitsForNodeInitialization(t *testin
 	gomock.InOrder(
 		k8sAPI.EXPECT().GetNode(NodeName).Return(currentNode, nil),
 		k8sAPI.EXPECT().GetNode(NodeName).DoAndReturn(func(string) (*v1.Node, error) {
-			require.NoError(t, provider.addTrunkToCache(NodeName, fakeTrunk))
+			provider.addTrunkToCache(NodeName, fakeTrunk)
 			return currentNode, nil
 		}),
 		k8sAPI.EXPECT().GetNode(NodeName).Return(currentNode, nil),

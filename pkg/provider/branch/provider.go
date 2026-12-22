@@ -113,7 +113,6 @@ var (
 
 	prometheusRegistered = false
 
-	ErrTrunkExistInCache = fmt.Errorf("trunk eni already exist in cache")
 	ErrMissingInstanceID = errors.New("instance ID is required")
 )
 
@@ -228,13 +227,7 @@ func (b *branchENIProvider) InitResource(instance ec2.EC2Instance) error {
 		return fmt.Errorf("initializing trunk, %w", err)
 	}
 	branchProviderOperationLatency.WithLabelValues(operationInitTrunk, "1").Observe(timeSinceSeconds(start))
-	// Add the Trunk ENI to cache if it does not already exist
-	if err := b.addTrunkToCache(nodeName, trunkENI); err != nil {
-		if err != ErrTrunkExistInCache {
-			branchProviderOperationsErrCount.WithLabelValues("add_trunk_to_cache").Inc()
-			return err
-		}
-	}
+	b.addTrunkToCache(nodeName, trunkENI)
 	// A failed write only disables fast restore on the next controller restart.
 	b.persistCNINodeCheckpoint(nodeName, instance, trunkENI)
 	b.SubmitAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(nodeName, instanceID))
@@ -287,9 +280,15 @@ func (b *branchENIProvider) prepareTrunkForAllocation(
 // leading to all the pod events to be ignored since the node has been de initialized and hence leaking branch ENs.
 func (b *branchENIProvider) DeInitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
+	trunkENI, registered := b.getRegisteredTrunk(nodeName, instance.InstanceID())
+	if !registered {
+		// Nothing is cached for this registration, so the delayed delete would have nothing to do.
+		return nil
+	}
 	b.log.Info("will clean up resources later to allow pods to be evicted first",
 		"node name", nodeName, "cleanup after", NodeDeleteRequeueRequestDelay)
-	b.workerPool.SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(nodeName, instance.InstanceID()), NodeDeleteRequeueRequestDelay)
+	b.workerPool.SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(nodeName, instance.InstanceID(), trunkENI),
+		NodeDeleteRequeueRequestDelay)
 	return nil
 }
 
@@ -318,7 +317,8 @@ func (b *branchENIProvider) ProcessAsyncJob(job interface{}) (ctrl.Result, error
 		}
 		return b.ProcessDeleteQueue(onDemandJob.NodeName, onDemandJob.InstanceID)
 	case worker.OperationDeleteNode:
-		return b.DeleteNode(onDemandJob.NodeName, onDemandJob.InstanceID)
+		expected, _ := onDemandJob.Trunk.(trunk.TrunkENI)
+		return b.DeleteNode(onDemandJob.NodeName, onDemandJob.InstanceID, expected)
 	case worker.OperationClearCheckpoint:
 		return b.clearCheckpoint(onDemandJob.NodeName, onDemandJob.InstanceID)
 	}
@@ -326,11 +326,11 @@ func (b *branchENIProvider) ProcessAsyncJob(job interface{}) (ctrl.Result, error
 	return ctrl.Result{}, fmt.Errorf("unsupported operation type")
 }
 
-func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string) (ctrl.Result, error) {
+func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string, expected trunk.TrunkENI) (ctrl.Result, error) {
 	if instanceID == "" {
 		return ctrl.Result{}, ErrMissingInstanceID
 	}
-	trunkENI := b.removeTrunkFromCache(nodeName, instanceID)
+	trunkENI := b.removeTrunkIfCurrent(nodeName, instanceID, expected)
 	if trunkENI == nil {
 		return ctrl.Result{}, nil
 	}
@@ -589,20 +589,19 @@ func (b *branchENIProvider) DeleteBranchUsedByPods(nodeName string, UID string) 
 	return retry, nil
 }
 
-func (b *branchENIProvider) addTrunkToCache(nodeName string, trunkENI trunk.TrunkENI) error {
+func (b *branchENIProvider) addTrunkToCache(nodeName string, trunkENI trunk.TrunkENI) {
 	instanceID := trunkENI.InstanceID()
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
+	// Replace any previous registration for this instance: a node re-initialized inside the delete window must
+	// supersede the old object so the delayed delete, keyed to that object, no-ops. InitTrunk rebuilds the used
+	// and queued branch state, so the fresh object fully replaces the old one.
 	if previous, ok := b.trunksByInstance[instanceID]; ok {
-		if previous.nodeName == nodeName {
-			return ErrTrunkExistInCache
-		}
 		b.unindexTrunkLocked(previous)
 	}
 	b.trunksByInstance[instanceID] = trunkRegistration{nodeName, trunkENI}
 	b.trunksByNode[nodeName] = append(b.trunksByNode[nodeName], trunkENI)
-	return nil
 }
 
 func (b *branchENIProvider) unindexTrunkLocked(old trunkRegistration) {
@@ -615,12 +614,17 @@ func (b *branchENIProvider) unindexTrunkLocked(old trunkRegistration) {
 	}
 }
 
-func (b *branchENIProvider) removeTrunkFromCache(nodeName, instanceID string) trunk.TrunkENI {
+// removeTrunkIfCurrent removes the registration only while it still holds the exact trunk the delete was
+// scheduled for; a node re-initialized inside the delete window registered a fresh object that must survive.
+func (b *branchENIProvider) removeTrunkIfCurrent(nodeName, instanceID string, expected trunk.TrunkENI) trunk.TrunkENI {
+	if expected == nil {
+		return nil
+	}
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
 	entry, ok := b.trunksByInstance[instanceID]
-	if !ok || entry.nodeName != nodeName {
+	if !ok || entry.nodeName != nodeName || entry.trunk != expected {
 		return nil
 	}
 	b.unindexTrunkLocked(entry)

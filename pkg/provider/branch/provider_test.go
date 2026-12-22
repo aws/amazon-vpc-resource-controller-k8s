@@ -120,8 +120,10 @@ func getProviderAndMockK8sWrapper(ctrl *gomock.Controller) (branchENIProvider, *
 func getProviderWithMockWorker(ctrl *gomock.Controller) (branchENIProvider, *mock_worker.MockWorker) {
 	mockWorker := mock_worker.NewMockWorker(ctrl)
 	return branchENIProvider{
-		log:        zap.New(zap.UseDevMode(true)).WithName("branch provider"),
-		workerPool: mockWorker,
+		log:              zap.New(zap.UseDevMode(true)).WithName("branch provider"),
+		workerPool:       mockWorker,
+		trunksByInstance: make(map[string]trunkRegistration),
+		trunksByNode:     make(map[string][]trunk.TrunkENI),
 	}, mockWorker
 }
 
@@ -137,7 +139,7 @@ func getProvider() branchENIProvider {
 func cacheCurrentTrunk(t *testing.T, provider *branchENIProvider, current *mock_trunk.MockTrunkENI) {
 	t.Helper()
 	current.EXPECT().InstanceID().Return(restoredInstanceID).AnyTimes()
-	assert.NoError(t, provider.addTrunkToCache(NodeName, current))
+	provider.addTrunkToCache(NodeName, current)
 	provider.apiWrapper.K8sAPI.(*mock_k8s.MockK8sWrapper).EXPECT().GetNode(NodeName).Return(branchEligibleNode(NodeName, restoredInstanceID), nil).AnyTimes()
 }
 
@@ -369,7 +371,7 @@ func TestBranchENIProvider_FallbackAfterDeleteNodeKeepsCheckpointCleared(t *test
 		DoAndReturn(func(listPods func() ([]v1.Pod, error)) (ec2.EC2Instance, error) {
 			_, err := listPods()
 			assert.NoError(t, err)
-			_, err = provider.DeleteNode(NodeName, "i-0deleted")
+			_, err = provider.DeleteNode(NodeName, "i-0deleted", fakeTrunk)
 			assert.NoError(t, err)
 			return mock_ec2.NewMockEC2Instance(ctrl), nil
 		})
@@ -435,7 +437,7 @@ func TestBranchENIProvider_DeleteNodeClearsTheCheckpoint(t *testing.T) {
 			}
 			failuresBefore := checkpointPersistErrorCount(t)
 
-			result, err := provider.DeleteNode(NodeName, "i-0deleted")
+			result, err := provider.DeleteNode(NodeName, "i-0deleted", fakeTrunk)
 
 			assert.NoError(t, err)
 			assert.Equal(t, k8sCtrl.Result{}, result)
@@ -470,7 +472,7 @@ func TestBranchENIProvider_DeleteNodeCountsDroppedUnpreparedTrunk(t *testing.T) 
 			counter := unpreparedTrunkDroppedCount
 			before := writePrometheusMetric(t, counter).GetCounter().GetValue()
 
-			_, err := provider.DeleteNode(NodeName, "i-0deleted")
+			_, err := provider.DeleteNode(NodeName, "i-0deleted", fakeTrunk)
 
 			assert.NoError(t, err)
 			assert.Equal(t, before+test.wantCount, writePrometheusMetric(t, counter).GetCounter().GetValue())
@@ -484,7 +486,7 @@ func TestBranchENIProvider_DeleteNodeCountsDroppedUnpreparedTrunk(t *testing.T) 
 func TestBranchENIProvider_DeleteNodeIgnoresMissingTrunk(t *testing.T) {
 	provider := getProvider()
 
-	result, err := provider.DeleteNode(NodeName, "i-0gone")
+	result, err := provider.DeleteNode(NodeName, "i-0gone", nil)
 
 	assert.NoError(t, err)
 	assert.Equal(t, k8sCtrl.Result{}, result)
@@ -495,7 +497,7 @@ func TestBranchENIProvider_DeleteNodeIgnoresMissingTrunk(t *testing.T) {
 func TestBranchENIProvider_DeleteNodeRequiresInstanceID(t *testing.T) {
 	provider := getProvider()
 
-	_, err := provider.DeleteNode(NodeName, "")
+	_, err := provider.DeleteNode(NodeName, "", nil)
 
 	assert.ErrorIs(t, err, ErrMissingInstanceID)
 }
@@ -535,9 +537,9 @@ func TestBranchENIProvider_ClearCheckpointJob(t *testing.T) {
 	}
 }
 
-// TestBranchENIProvider_removeTrunkFromCache tests that once trunk ENI is removed from cache it's actually removed from
-// memory
-func TestBranchENIProvider_removeTrunkFromCache(t *testing.T) {
+// TestBranchENIProvider_removeTrunkIfCurrent tests that the registration is removed when it still holds the
+// exact trunk the delete was scheduled for
+func TestBranchENIProvider_removeTrunkIfCurrent(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -545,8 +547,8 @@ func TestBranchENIProvider_removeTrunkFromCache(t *testing.T) {
 
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 	fakeTrunk.EXPECT().InstanceID().Return(restoredInstanceID)
-	assert.NoError(t, provider.addTrunkToCache(NodeName, fakeTrunk))
-	provider.removeTrunkFromCache(NodeName, restoredInstanceID)
+	provider.addTrunkToCache(NodeName, fakeTrunk)
+	assert.Equal(t, fakeTrunk, provider.removeTrunkIfCurrent(NodeName, restoredInstanceID, fakeTrunk))
 	_, err := provider.DeleteBranchUsedByPods(NodeName, PodUID1)
 	assert.NoError(t, err)
 
@@ -554,28 +556,42 @@ func TestBranchENIProvider_removeTrunkFromCache(t *testing.T) {
 	assert.False(t, ok)
 }
 
-// TestBranchENIProvider_removeTrunkFromCache_TrunkOfNewInstance tests that removing the trunk of a replaced instance
-// keeps the trunk a new instance with the same node name cached in the meantime
-func TestBranchENIProvider_removeTrunkFromCache_TrunkOfNewInstance(t *testing.T) {
+// TestBranchENIProvider_removeTrunkIfCurrent_TrunkOfNewInstance tests that removing the trunk of a replaced
+// instance keeps the trunk a new instance with the same node name cached in the meantime
+func TestBranchENIProvider_removeTrunkIfCurrent_TrunkOfNewInstance(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
 	provider := getProvider()
 
+	oldTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 	newTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 	newTrunk.EXPECT().InstanceID().Return("i-new")
-	assert.NoError(t, provider.addTrunkToCache(NodeName, newTrunk))
-	provider.removeTrunkFromCache(NodeName, "i-old")
+	provider.addTrunkToCache(NodeName, newTrunk)
+	assert.Nil(t, provider.removeTrunkIfCurrent(NodeName, "i-old", oldTrunk))
 
 	assert.Equal(t, newTrunk, provider.trunksByInstance["i-new"].trunk)
 }
 
-// TestBranchENIProvider_removeTrunkFromCache_NotExists tests delete doesn't panic if entry doesn't exist in cache
-func TestBranchENIProvider_removeTrunkFromCache_NotExists(t *testing.T) {
+// TestBranchENIProvider_removeTrunkIfCurrent_Superseded tests that a delete scheduled for a previous trunk object
+// leaves a re-initialized registration of the same instance untouched (issue #733)
+func TestBranchENIProvider_removeTrunkIfCurrent_Superseded(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
 	provider := getProvider()
 
-	// A defensive cleanup call without a trunk is a no-op.
-	assert.Nil(t, provider.removeTrunkFromCache(NodeName, "i-missing"))
+	oldTrunk := mock_trunk.NewMockTrunkENI(ctrl)
+	newTrunk := mock_trunk.NewMockTrunkENI(ctrl)
+	newTrunk.EXPECT().InstanceID().Return(restoredInstanceID)
+	provider.addTrunkToCache(NodeName, newTrunk)
+
+	assert.Nil(t, provider.removeTrunkIfCurrent(NodeName, restoredInstanceID, oldTrunk))
+	assert.Equal(t, newTrunk, provider.trunksByInstance[restoredInstanceID].trunk)
+
+	// A defensive call without a trunk is a no-op.
+	assert.Nil(t, provider.removeTrunkIfCurrent(NodeName, restoredInstanceID, nil))
+	assert.Equal(t, newTrunk, provider.trunksByInstance[restoredInstanceID].trunk)
 }
 
 // TestBranchENIProvider_addTrunkToCache tests entry is added to cache
@@ -587,30 +603,33 @@ func TestBranchENIProvider_addTrunkToCache(t *testing.T) {
 
 	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 	fakeTrunk.EXPECT().InstanceID().Return(restoredInstanceID)
-	err := provider.addTrunkToCache(NodeName, fakeTrunk)
+	provider.addTrunkToCache(NodeName, fakeTrunk)
 
-	assert.NoError(t, err)
 	trunkENI, ok := provider.getRegisteredTrunk(NodeName, restoredInstanceID)
 
 	assert.True(t, ok)
 	assert.Equal(t, fakeTrunk, trunkENI)
 }
 
-// TestBranchENIProvider_addTrunkToCache_AlreadyExist tests error is thrown if adding an entry that already exists
-// in the memory
-func TestBranchENIProvider_addTrunkToCache_AlreadyExist(t *testing.T) {
+// TestBranchENIProvider_addTrunkToCache_SameInstance tests that re-adding the same instance replaces the
+// previous registration with the fresh object, so a pending delete keyed to the old object no-ops
+func TestBranchENIProvider_addTrunkToCache_SameInstance(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
 	provider := getProvider()
 
-	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
-	fakeTrunk.EXPECT().InstanceID().Return(restoredInstanceID).AnyTimes()
-	provider.trunksByInstance[restoredInstanceID] = trunkRegistration{NodeName, fakeTrunk}
+	oldTrunk := mock_trunk.NewMockTrunkENI(ctrl)
+	oldTrunk.EXPECT().InstanceID().Return(restoredInstanceID).AnyTimes()
+	newTrunk := mock_trunk.NewMockTrunkENI(ctrl)
+	newTrunk.EXPECT().InstanceID().Return(restoredInstanceID).AnyTimes()
+	provider.trunksByInstance[restoredInstanceID] = trunkRegistration{NodeName, oldTrunk}
+	provider.trunksByNode[NodeName] = []trunk.TrunkENI{oldTrunk}
 
-	err := provider.addTrunkToCache(NodeName, fakeTrunk)
+	provider.addTrunkToCache(NodeName, newTrunk)
 
-	assert.ErrorIs(t, err, ErrTrunkExistInCache)
+	assert.Equal(t, newTrunk, provider.trunksByInstance[restoredInstanceID].trunk)
+	assert.Equal(t, []trunk.TrunkENI{newTrunk}, provider.trunksByNode[NodeName])
 }
 
 // TestBranchENIProvider_addTrunkToCache_ReplacedInstance keeps both trunks while the earlier instance is cleaned up.
@@ -626,7 +645,7 @@ func TestBranchENIProvider_addTrunkToCache_ReplacedInstance(t *testing.T) {
 	newTrunk.EXPECT().InstanceID().Return(restoredInstanceID).AnyTimes()
 	provider.trunksByInstance["i-0old"] = trunkRegistration{NodeName, oldTrunk}
 
-	assert.NoError(t, provider.addTrunkToCache(NodeName, newTrunk))
+	provider.addTrunkToCache(NodeName, newTrunk)
 	assert.Equal(t, oldTrunk, provider.trunksByInstance["i-0old"].trunk)
 	assert.Equal(t, newTrunk, provider.trunksByInstance[restoredInstanceID].trunk)
 }
@@ -644,8 +663,8 @@ func TestBranchENIProvider_DeleteBranchUsedByPods(t *testing.T) {
 
 	fakeTrunk1.EXPECT().InstanceID().Return("i-one")
 	fakeTrunk2.EXPECT().InstanceID().Return("i-two")
-	assert.NoError(t, provider.addTrunkToCache(NodeName, fakeTrunk1))
-	assert.NoError(t, provider.addTrunkToCache(NodeName+"2", fakeTrunk2))
+	provider.addTrunkToCache(NodeName, fakeTrunk1)
+	provider.addTrunkToCache(NodeName+"2", fakeTrunk2)
 
 	fakeTrunk1.EXPECT().PushBranchENIsToCoolDownQueue(PodUID1)
 
@@ -667,8 +686,8 @@ func TestBranchENIProvider_DeleteBranchUsedByPods_PodNotFound(t *testing.T) {
 
 	fakeTrunk1.EXPECT().InstanceID().Return("i-one")
 	fakeTrunk2.EXPECT().InstanceID().Return("i-two")
-	assert.NoError(t, provider.addTrunkToCache(NodeName, fakeTrunk1))
-	assert.NoError(t, provider.addTrunkToCache(NodeName+"2", fakeTrunk2))
+	provider.addTrunkToCache(NodeName, fakeTrunk1)
+	provider.addTrunkToCache(NodeName+"2", fakeTrunk2)
 
 	fakeTrunk1.EXPECT().PushBranchENIsToCoolDownQueue(PodUID1)
 
@@ -685,7 +704,7 @@ func TestBranchENIProvider_DeleteBranchUsedByPodsRequeuesADeferredDelete(t *test
 			provider := getProvider()
 			fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
 			fakeTrunk.EXPECT().InstanceID().Return(restoredInstanceID)
-			assert.NoError(t, provider.addTrunkToCache(NodeName, fakeTrunk))
+			provider.addTrunkToCache(NodeName, fakeTrunk)
 			fakeTrunk.EXPECT().PushBranchENIsToCoolDownQueue(PodUID1).Return(deferred)
 			want := k8sCtrl.Result{}
 			if deferred {
@@ -700,21 +719,27 @@ func TestBranchENIProvider_DeleteBranchUsedByPodsRequeuesADeferredDelete(t *test
 	}
 }
 
-// TestBranchENIProvider_DeInitResources verifies that resources is removed from cache after calling de init workflow
+// TestBranchENIProvider_DeInitResources verifies that de-init schedules a delayed delete carrying the exact
+// cached trunk, and skips scheduling when nothing is registered for the instance.
 func TestBranchENIProvider_DeInitResources(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
 	provider, mockWorker := getProviderWithMockWorker(ctrl)
 	mockInstance := mock_ec2.NewMockEC2Instance(ctrl)
+	mockInstance.EXPECT().Name().Return(NodeName).AnyTimes()
+	mockInstance.EXPECT().InstanceID().Return(restoredInstanceID).AnyTimes()
 
-	mockInstance.EXPECT().Name().Return(NodeName)
-	mockInstance.EXPECT().InstanceID().Return(restoredInstanceID)
-	mockWorker.EXPECT().SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(NodeName, restoredInstanceID), NodeDeleteRequeueRequestDelay)
+	// No registration: nothing is scheduled.
+	assert.NoError(t, provider.DeInitResource(mockInstance))
 
-	err := provider.DeInitResource(mockInstance)
+	fakeTrunk := mock_trunk.NewMockTrunkENI(ctrl)
+	fakeTrunk.EXPECT().InstanceID().Return(restoredInstanceID)
+	provider.addTrunkToCache(NodeName, fakeTrunk)
+	mockWorker.EXPECT().SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(NodeName, restoredInstanceID, fakeTrunk),
+		NodeDeleteRequeueRequestDelay)
 
-	assert.NoError(t, err)
+	assert.NoError(t, provider.DeInitResource(mockInstance))
 }
 
 // TestBranchENIProvider_GetResourceCapacity tests that the correct capacity is returned for supported instance types
@@ -1348,6 +1373,69 @@ func TestBranchENIProvider_NodeNameReusedInsideDeleteWindow(t *testing.T) {
 	}
 }
 
+// A node de-initialized and initialized again inside the delete window keeps its fresh trunk: the delayed delete
+// was scheduled for the superseded registration object and must no-op (issue #733's same-instance variant).
+func TestBranchENIProvider_SameInstanceReinitializedInsideDeleteWindow(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	provider, instance, state, trunkID := prepareInitResourceSuccess(ctrl, nil)
+	mockWorker := provider.workerPool.(*mock_worker.MockWorker)
+	instance.EXPECT().Name().Return(NodeName).AnyTimes()
+
+	oldTrunk := mock_trunk.NewMockTrunkENI(ctrl)
+	oldTrunk.EXPECT().InstanceID().Return(state.InstanceID).AnyTimes()
+	oldTrunk.EXPECT().NeedsPreparation().Return(false).AnyTimes()
+	provider.addTrunkToCache(NodeName, oldTrunk)
+
+	var deleteJob interface{}
+	mockWorker.EXPECT().SubmitJobAfter(gomock.Any(), NodeDeleteRequeueRequestDelay).
+		Do(func(job interface{}, _ time.Duration) { deleteJob = job })
+
+	assert.NoError(t, provider.DeInitResource(instance))
+	assert.NoError(t, provider.InitResource(instance))
+	// The checkpoint stays untouched: no ClearCNINodeCheckpoint expectation.
+	result, err := provider.ProcessAsyncJob(deleteJob)
+	assert.NoError(t, err)
+	assert.Empty(t, result)
+
+	trunkENI, found := provider.getTrunkFromCache(NodeName)
+	if assert.True(t, found, "a node re-initialized inside the delete window must keep a cached trunk") {
+		assert.Equal(t, trunkID, trunkENI.TrunkENIID())
+	}
+}
+
+// A de-initialization after the re-initialization still removes the fresh trunk and clears the checkpoint.
+func TestBranchENIProvider_DeInitAfterReinitializationRemoves(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	provider, instance, state, _ := prepareInitResourceSuccess(ctrl, nil)
+	mockWorker := provider.workerPool.(*mock_worker.MockWorker)
+	mockK8sAPI := provider.apiWrapper.K8sAPI.(*mock_k8s.MockK8sWrapper)
+	instance.EXPECT().Name().Return(NodeName).AnyTimes()
+
+	oldTrunk := mock_trunk.NewMockTrunkENI(ctrl)
+	oldTrunk.EXPECT().InstanceID().Return(state.InstanceID).AnyTimes()
+	oldTrunk.EXPECT().NeedsPreparation().Return(false).AnyTimes()
+	provider.addTrunkToCache(NodeName, oldTrunk)
+
+	var jobs []interface{}
+	mockWorker.EXPECT().SubmitJobAfter(gomock.Any(), NodeDeleteRequeueRequestDelay).Times(2).
+		Do(func(job interface{}, _ time.Duration) { jobs = append(jobs, job) })
+	mockK8sAPI.EXPECT().ClearCNINodeCheckpoint(NodeName, state.InstanceID).Return(nil)
+
+	assert.NoError(t, provider.DeInitResource(instance))
+	assert.NoError(t, provider.InitResource(instance))
+	assert.NoError(t, provider.DeInitResource(instance))
+
+	_, err := provider.ProcessAsyncJob(jobs[0])
+	assert.NoError(t, err)
+	_, found := provider.getTrunkFromCache(NodeName)
+	assert.True(t, found, "the superseded delete must not remove the fresh trunk")
+
+	_, err = provider.ProcessAsyncJob(jobs[1])
+	assert.NoError(t, err)
+	_, found = provider.getTrunkFromCache(NodeName)
+	assert.False(t, found, "the delete scheduled for the fresh trunk must remove it")
+}
+
 func TestDelayedPodDeleteAfterNodeReplacement(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
@@ -1363,7 +1451,7 @@ func TestDelayedPodDeleteAfterNodeReplacement(t *testing.T) {
 			provider, kube := getProviderAndMockK8sWrapper(ctrl)
 			pod := podOwningBranch(t, PodUID1, restoredBranchENIID, 1, "assoc-a")
 			old, _ := newRestoredTrunkForProvider(t, ctrl, []v1.Pod{pod})
-			assert.NoError(t, provider.addTrunkToCache(NodeName, old))
+			provider.addTrunkToCache(NodeName, old)
 			current := branchEligibleNode(NodeName, restoredInstanceID)
 			var nodeErr error
 			kube.EXPECT().GetNode(NodeName).DoAndReturn(func(string) (*v1.Node, error) {
@@ -1375,7 +1463,7 @@ func TestDelayedPodDeleteAfterNodeReplacement(t *testing.T) {
 				replacement := mock_trunk.NewMockTrunkENI(ctrl)
 				replacement.EXPECT().InstanceID().Return("i-new").AnyTimes()
 				replacement.EXPECT().PushBranchENIsToCoolDownQueue(PodUID1).AnyTimes()
-				assert.NoError(t, provider.addTrunkToCache(NodeName, replacement))
+				provider.addTrunkToCache(NodeName, replacement)
 			}
 
 			result, err := provider.ProcessAsyncJob(job)
@@ -1393,8 +1481,8 @@ func TestInstanceRenamedBeforeDelayedDelete(t *testing.T) {
 	old := mock_trunk.NewMockTrunkENI(ctrl)
 	old.EXPECT().InstanceID().Return(state.InstanceID).AnyTimes()
 	old.EXPECT().NeedsPreparation().Return(false).AnyTimes()
-	assert.NoError(t, provider.addTrunkToCache("old-name", old))
-	deleteJob := worker.NewOnDemandDeleteNodeJob("old-name", state.InstanceID)
+	provider.addTrunkToCache("old-name", old)
+	deleteJob := worker.NewOnDemandDeleteNodeJob("old-name", state.InstanceID, old)
 	sweep := worker.NewOnDemandProcessDeleteQueueJob("old-name", state.InstanceID)
 
 	assert.NoError(t, provider.InitResource(instance))
@@ -1416,7 +1504,7 @@ func TestAllocationRechecksOwnershipAfterPreparation(t *testing.T) {
 			provider, pods, _, kube := getProviderAndMocks(ctrl)
 			old := mock_trunk.NewMockTrunkENI(ctrl)
 			old.EXPECT().InstanceID().Return("i-old").AnyTimes()
-			assert.NoError(t, provider.addTrunkToCache(NodeName, old))
+			provider.addTrunkToCache(NodeName, old)
 			current := branchEligibleNode(NodeName, "i-old")
 			var nodeErr error
 			kube.EXPECT().GetNode(NodeName).DoAndReturn(func(string) (*v1.Node, error) {
@@ -1450,11 +1538,11 @@ func TestQueueSweepStopsWhenInstanceRenamedDuringPreparation(t *testing.T) {
 	next := mock_trunk.NewMockTrunkENI(ctrl)
 	old.EXPECT().InstanceID().Return(restoredInstanceID)
 	next.EXPECT().InstanceID().Return(restoredInstanceID)
-	assert.NoError(t, provider.addTrunkToCache("old", old))
+	provider.addTrunkToCache("old", old)
 	old.EXPECT().NeedsPreparation().Return(true)
 	old.EXPECT().HasPendingDeletions().Return(true)
 	old.EXPECT().PrepareForAllocation(gomock.Any()).Do(func(func() ([]v1.Pod, error)) {
-		assert.NoError(t, provider.addTrunkToCache("new", next))
+		provider.addTrunkToCache("new", next)
 	})
 
 	result, err := provider.ProcessDeleteQueue("old", restoredInstanceID)

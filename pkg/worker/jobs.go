@@ -54,6 +54,9 @@ type OnDemandJob struct {
 	NodeName string
 	// InstanceID is the EC2 instance the job was submitted for, set when the node name can be reused by a new instance
 	InstanceID string
+	// Trunk is the exact trunk registration a DeleteNode job was scheduled for; the delete no-ops when the cache
+	// no longer holds this object, so a re-initialized node keeps its fresh trunk.
+	Trunk any `json:"-"`
 }
 
 // NewOnDemandDeleteJob returns an on demand job for operation Create or Update
@@ -92,12 +95,15 @@ func NewOnDemandProcessDeleteQueueJob(nodeName string, instanceID string) OnDema
 	}
 }
 
-// NewOnDemandDeleteNodeJob returns a delete node job for the given instance
-func NewOnDemandDeleteNodeJob(nodeName string, instanceID string) OnDemandJob {
+// NewOnDemandDeleteNodeJob returns a delete node job for the given instance and its trunk registration at
+// scheduling time. The delete applies only while the cache still holds that exact object, so a node
+// re-initialized inside the delete window keeps its fresh trunk (issue #733).
+func NewOnDemandDeleteNodeJob(nodeName string, instanceID string, trunk any) OnDemandJob {
 	return OnDemandJob{
 		Operation:  OperationDeleteNode,
 		NodeName:   nodeName,
 		InstanceID: instanceID,
+		Trunk:      trunk,
 	}
 }
 

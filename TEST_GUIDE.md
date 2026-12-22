@@ -147,6 +147,12 @@ verify each ID and UID against the log and the target before cleanup.
   with the desired subnet in EC2. Record any interface created with the old
   config before the agent corrected the spec. Updating the spec does not move
   an existing interface. The automated runner reuses one launch template.
+- **Same instance re-registered (issue #733).** Delete only the Node object of
+  a managed SGP node and let the same kubelet re-register it in under 60 s
+  (restart the kubelet, or a managed to unmanaged to managed label toggle).
+  More than 60 s after the deletion, create a policy-matching pod and check it
+  receives a branch ENI. The delayed cleanup of the old registration must not
+  remove the re-registered node's trunk from the cache.
 - **SGP disabled.** Check separately with a fresh node on which
   `ENABLE_POD_ENI=false`. The agent must leave CNINode features untouched.
   This differs from an ordinary pod on an SGP-enabled node. An inherited
