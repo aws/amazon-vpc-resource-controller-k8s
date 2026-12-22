@@ -166,7 +166,7 @@ func main() {
 	flag.IntVar(&instanceClientBurst, "instance-client-burst", 18, "The instance client burst limit")
 	// API Server QPS & burst
 	// Use the same values as default client (https://github.com/kubernetes-sigs/controller-runtime/blob/main/pkg/client/config/config.go#L85)
-	flag.IntVar(&apiServerQPS, "apiserver-qps", 100, "The API server client QPS rate")
+	flag.IntVar(&apiServerQPS, "apiserver-qps", 20, "The API server client QPS rate")
 	flag.IntVar(&apiServerBurst, "apiserver-burst", 30, "The API server client burst limit")
 	flag.IntVar(&maxPodConcurrentReconciles, "max-pod-reconcile", 20, "The maximum number of concurrent reconciles for pod controller")
 	flag.IntVar(&maxNodeConcurrentReconciles, "max-node-reconcile", 10, "The maximum number of concurrent reconciles for node controller")
