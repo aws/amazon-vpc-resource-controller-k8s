@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/worker"
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	v1 "k8s.io/api/core/v1"
@@ -88,8 +90,11 @@ type CNINodeReconciler struct {
 	vpcId              string
 	finalizerManager   k8s.FinalizerManager
 	newResourceCleaner func(nodeID string, eC2Wrapper ec2API.EC2Wrapper, vpcID string) cleanup.ResourceCleaner
-	pendingFeatures    map[string]cachedCNINodeState
-	pendingFeaturesMu  sync.Mutex
+	// cleanupWorker runs EC2 leaked-resource cleanup off the reconcile workers, so a scale-in burst with EC2
+	// throttling cannot block CNINode creation for joining nodes.
+	cleanupWorker     worker.Worker
+	pendingFeatures   map[string]cachedCNINodeState
+	pendingFeaturesMu sync.Mutex
 }
 
 const pendingFeaturesTTL = 5 * time.Minute
@@ -124,8 +129,23 @@ func NewCNINodeReconciler(
 		vpcId:              vpcId,
 		finalizerManager:   finalizerManager,
 		newResourceCleaner: newResourceCleaner,
+		cleanupWorker:      worker.NewDefaultWorkerPool("cninode cleanup", 3, 1, logger, ctx),
 		pendingFeatures:    make(map[string]cachedCNINodeState),
 	}
+}
+
+// cleanupNodeResources deletes EC2 resources leaked by a terminated node. Errors are logged and counted, not
+// retried here: the cluster-wide ENI cleaner deletes anything left behind on its 30-minute schedule.
+func (r *CNINodeReconciler) cleanupNodeResources(job interface{}) (ctrl.Result, error) {
+	nodeID, ok := job.(string)
+	if !ok {
+		return ctrl.Result{}, nil
+	}
+	if err := r.newResourceCleaner(nodeID, r.eC2Wrapper, r.vpcId).DeleteLeakedResources(); err != nil {
+		r.log.Error(err, "failed to cleanup resources during node termination", "nodeID", nodeID)
+		ec2API.NodeTerminationENICleanupFailure.Inc()
+	}
+	return ctrl.Result{}, nil
 }
 
 //+kubebuilder:rbac:groups=vpcresources.k8s.aws,resources=cninodes,verbs=get;list;watch;create;update;patch;
@@ -167,6 +187,11 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		err := r.createCNINodeForNode(ctx, node, r.pendingFeaturesFor(req.Name))
 		if err == errNodeInstanceIDMissing {
 			return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
+		}
+		if errors.IsAlreadyExists(err) {
+			// The cache said NotFound but another writer recreated the object in the gap. Keep the pending
+			// features and re-evaluate against the object that won.
+			return ctrl.Result{Requeue: true}, nil
 		}
 		if err != nil {
 			recreateCNINodeErrCount.Inc()
@@ -248,15 +273,13 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if !nodeFound && cniNode.Labels[config.NodeLabelOS] == config.OSLinux {
 		if nodeID := cniNode.Spec.Tags[config.NetworkInterfaceNodeIDKey]; nodeID != "" {
-			if err := r.newResourceCleaner(nodeID, r.eC2Wrapper, r.vpcId).DeleteLeakedResources(); err != nil {
-				r.log.Error(err, "failed to cleanup resources during node termination")
-				ec2API.NodeTerminationENICleanupFailure.Inc()
-			}
+			r.cleanupWorker.SubmitJob(nodeID)
 		}
 	}
 	if nodeFound && hasFinalizerOtherThan(cniNode.Finalizers, config.NodeTerminationFinalizer) {
 		return ctrl.Result{}, nil
 	}
+	hadFinalizer := slices.Contains(cniNode.Finalizers, config.NodeTerminationFinalizer)
 	if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -264,7 +287,9 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if !nodeFound {
 		return ctrl.Result{}, nil
 	}
-	recreateCNINodeCallCount.Inc()
+	if hadFinalizer {
+		recreateCNINodeCallCount.Inc()
+	}
 	return ctrl.Result{RequeueAfter: time.Second}, nil
 }
 
@@ -324,6 +349,9 @@ func (r *CNINodeReconciler) SetupWithManager(mgr ctrl.Manager, maxNodeConcurrent
 	if !prometheusRegistered {
 		prometheusRegister()
 	}
+	if err := r.cleanupWorker.StartWorkerPool(r.cleanupNodeResources); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.CNINode{}).
 		Watches(&v1.Node{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
@@ -373,5 +401,5 @@ func (r *CNINodeReconciler) createCNINodeForNode(ctx context.Context, node *v1.N
 			ManagedBy: state.managedBy,
 		},
 	}
-	return client.IgnoreAlreadyExists(r.Client.Create(ctx, cniNode))
+	return r.Client.Create(ctx, cniNode)
 }

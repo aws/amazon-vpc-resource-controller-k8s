@@ -14,6 +14,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/worker"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,15 +56,20 @@ func NewCNINodeMock(ctrl *gomock.Controller, mockObjects ...client.Object) *CNIN
 	_ = corev1.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
 	client := fakeClient.NewClientBuilder().WithScheme(scheme).WithObjects(mockObjects...).Build()
-	return &CNINodeMock{
+	mock := &CNINodeMock{
 		Reconciler: CNINodeReconciler{
-			Client:      client,
-			scheme:      scheme,
-			log:         zap.New(),
-			clusterName: mockClusterName,
-			vpcId:       "vpc-000000000000",
+			Client:        client,
+			scheme:        scheme,
+			log:           zap.New(),
+			clusterName:   mockClusterName,
+			vpcId:         "vpc-000000000000",
+			cleanupWorker: worker.NewDefaultWorkerPool("cninode cleanup", 1, 1, zap.New(), context.Background()),
 		},
 	}
+	if err := mock.Reconciler.cleanupWorker.StartWorkerPool(mock.Reconciler.cleanupNodeResources); err != nil {
+		panic(err)
+	}
+	return mock
 }
 
 func TestCNINodeReconcile(t *testing.T) {
@@ -78,6 +84,8 @@ func TestCNINodeReconcile(t *testing.T) {
 		mockEC2API           *mock_api.MockEC2APIHelper
 		mockCNINode          *CNINodeMock
 	}
+	// cleanerDone synchronizes with the async cleanup worker before gomock verifies expectations.
+	cleanerDone := make(chan struct{}, 1)
 	tests := []struct {
 		name    string
 		args    args
@@ -157,7 +165,11 @@ func TestCNINodeReconcile(t *testing.T) {
 					assert.Equal(t, "i-1234567890", nodeID)
 					return f.mockResourceCleaner
 				}
-				f.mockResourceCleaner.EXPECT().DeleteLeakedResources().Times(1).Return(nil)
+				f.mockResourceCleaner.EXPECT().DeleteLeakedResources().Times(1).
+					DoAndReturn(func() error {
+						cleanerDone <- struct{}{}
+						return nil
+					})
 				f.mockFinalizerManager.EXPECT().
 					RemoveFinalizers(gomock.Any(), gomock.Any(), config.NodeTerminationFinalizer).
 					Return(nil)
@@ -166,6 +178,11 @@ func TestCNINodeReconcile(t *testing.T) {
 			asserts: func(res reconcile.Result, err error, cniNode *v1alpha1.CNINode) {
 				assert.NoError(t, err)
 				assert.Equal(t, res, reconcile.Result{})
+				select {
+				case <-cleanerDone:
+				case <-time.After(5 * time.Second):
+					t.Fatal("async cleanup job did not run")
+				}
 			},
 		},
 		{
