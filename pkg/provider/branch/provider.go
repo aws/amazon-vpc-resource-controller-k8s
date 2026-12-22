@@ -96,7 +96,7 @@ var (
 	)
 
 	// Visibility, not an error: it also fires when a controller restart overlaps node scale-in, and the dropped
-	// trunk's queued branch ENIs are still cleaned, by the cluster ENI cleaner on its own schedule.
+	// trunk's queued branch ENIs are still cleaned, by the cluster ENI cleaner on its 30-minute schedule.
 	unpreparedTrunkDroppedCount = prometheus.NewCounter(
 		prometheus.CounterOpts{
 			Name: "unprepared_trunk_dropped_total",
@@ -538,6 +538,15 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 		b.log.Info("pushed the ENIs to the delete queue as failed to unmarshal ENI details", "ENI/s", branchENIs)
 		branchProviderOperationsErrCount.WithLabelValues("annotate_branch_eni").Inc()
 		return ctrl.Result{}, err
+	}
+
+	// The node can be replaced under the same name during the EC2 calls above; annotating the pod with
+	// branch ENIs on the replaced instance's trunk would blackhole its networking.
+	if current, _ := b.getTrunkFromCache(nodeName); current != trunkENI {
+		trunkENI.PushENIsToFrontOfDeleteQueue(pod, branchENIs)
+		b.log.Info("pushed the ENIs to the delete queue as the node was replaced during branch ENI creation",
+			"ENI/s", branchENIs)
+		return ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}, nil
 	}
 
 	start = time.Now()
