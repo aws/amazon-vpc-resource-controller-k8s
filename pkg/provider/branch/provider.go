@@ -253,7 +253,9 @@ func (b *branchENIProvider) prepareTrunkForAllocation(
 	})
 	if err != nil {
 		var deferred *trunk.PreparationDeferred
-		if !errors.As(err, &deferred) || deferred.Err != nil {
+		// A terminated instance is the node's death, not an inventory failure: the trunk already logged it
+		// once, and this line feeds the prepare-trunk error log metrics.
+		if (!errors.As(err, &deferred) || deferred.Err != nil) && !errors.Is(err, ec2.ErrInstanceTerminated) {
 			b.log.Error(err, "branch inventory check failed", "node", nodeName)
 		}
 		return err
@@ -442,12 +444,15 @@ func (b *branchENIProvider) ProcessDeleteQueue(nodeName string) (ctrl.Result, er
 }
 
 // preparationRetry returns when to rerun a job that trunk preparation deferred, and whether an attempt failed.
+// A terminated instance is not a failure: preparation can never succeed, and the retries until the node
+// deletion drops the trunk would inflate the error count without any pod waiting on them.
 func preparationRetry(err error) (ctrl.Result, bool) {
 	var deferred *trunk.PreparationDeferred
 	if !errors.As(err, &deferred) {
 		return ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}, true
 	}
-	return ctrl.Result{RequeueAfter: deferred.After, Requeue: true}, deferred.Err != nil
+	failed := deferred.Err != nil && !errors.Is(deferred.Err, ec2.ErrInstanceTerminated)
+	return ctrl.Result{RequeueAfter: deferred.After, Requeue: true}, failed
 }
 
 // CreateAndAnnotateResources creates resource for the pod, the function can run concurrently for different pods without
