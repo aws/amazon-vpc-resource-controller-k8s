@@ -52,6 +52,11 @@ type OnDemandJob struct {
 	RequestCount int
 	// NodeName is the k8s node name
 	NodeName string
+	// InstanceID is the EC2 instance the job was submitted for, set when the node name can be reused by a new instance
+	InstanceID string
+	// Trunk is the exact trunk registration a DeleteNode job was scheduled for; the delete no-ops when the cache
+	// no longer holds this object, so a re-initialized node keeps its fresh trunk.
+	Trunk any `json:"-"`
 }
 
 // NewOnDemandDeleteJob returns an on demand job for operation Create or Update
@@ -81,32 +86,44 @@ func NewOnDemandReconcileNodeJob(nodeName string) OnDemandJob {
 	}
 }
 
-// NewOnDemandProcessDeleteQueueJob returns a process delete queue job
-func NewOnDemandProcessDeleteQueueJob(nodeName string) OnDemandJob {
+// NewOnDemandProcessDeleteQueueJob returns a process delete queue job.
+func NewOnDemandProcessDeleteQueueJob(nodeName string, instanceID string) OnDemandJob {
 	return OnDemandJob{
-		Operation: OperationProcessDeleteQueue,
-		NodeName:  nodeName,
+		Operation:  OperationProcessDeleteQueue,
+		NodeName:   nodeName,
+		InstanceID: instanceID,
 	}
 }
 
-// NewOnDemandDeleteNodeJob returns a delete node job
-func NewOnDemandDeleteNodeJob(nodeName string) OnDemandJob {
+// NewOnDemandDeleteNodeJob returns a delete node job for the given instance and its trunk registration at
+// scheduling time. The delete applies only while the cache still holds that exact object, so a node
+// re-initialized inside the delete window keeps its fresh trunk (issue #733).
+func NewOnDemandDeleteNodeJob(nodeName string, instanceID string, trunk any) OnDemandJob {
 	return OnDemandJob{
-		Operation: OperationDeleteNode,
-		NodeName:  nodeName,
+		Operation:  OperationDeleteNode,
+		NodeName:   nodeName,
+		InstanceID: instanceID,
+		Trunk:      trunk,
 	}
 }
 
 // NewOnDemandClearCheckpointJob returns a job that clears the CNINode checkpoint of a node no longer managed
-func NewOnDemandClearCheckpointJob(nodeName string) OnDemandJob {
+func NewOnDemandClearCheckpointJob(nodeName, instanceID string) OnDemandJob {
 	return OnDemandJob{
-		Operation: OperationClearCheckpoint,
-		NodeName:  nodeName,
+		Operation:  OperationClearCheckpoint,
+		InstanceID: instanceID,
+		NodeName:   nodeName,
 	}
+}
+
+// WarmPool identifies the pool that queued a job, even when another pool reuses the node name.
+type WarmPool interface {
+	ReconcilePool() *WarmPoolJob
 }
 
 // WarmPoolJob represents the job for a resource handler for warm pool resources
 type WarmPoolJob struct {
+	Pool WarmPool `json:"-"`
 	// Operation is the type of operation on warm pool
 	Operations Operations
 	// Resources can hold the resource to delete or the created resources
@@ -143,9 +160,10 @@ func NewWarmPoolDeleteJob(nodeName string, resourcesToDelete []string) *WarmPool
 	}
 }
 
-func NewWarmProcessDeleteQueueJob(nodeName string) *WarmPoolJob {
+func NewWarmProcessDeleteQueueJob(nodeName string, pool WarmPool) *WarmPoolJob {
 	return &WarmPoolJob{
 		Operations: OperationProcessDeleteQueue,
 		NodeName:   nodeName,
+		Pool:       pool,
 	}
 }

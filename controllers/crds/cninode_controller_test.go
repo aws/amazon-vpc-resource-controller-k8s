@@ -3,6 +3,7 @@ package crds
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 	mock_api "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/aws/ec2/api"
@@ -11,9 +12,14 @@ import (
 	ec2API "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2/api"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2/api/cleanup"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/worker"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -50,15 +56,20 @@ func NewCNINodeMock(ctrl *gomock.Controller, mockObjects ...client.Object) *CNIN
 	_ = corev1.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
 	client := fakeClient.NewClientBuilder().WithScheme(scheme).WithObjects(mockObjects...).Build()
-	return &CNINodeMock{
+	mock := &CNINodeMock{
 		Reconciler: CNINodeReconciler{
-			Client:      client,
-			scheme:      scheme,
-			log:         zap.New(),
-			clusterName: mockClusterName,
-			vpcId:       "vpc-000000000000",
+			Client:        client,
+			scheme:        scheme,
+			log:           zap.New(),
+			clusterName:   mockClusterName,
+			vpcId:         "vpc-000000000000",
+			cleanupWorker: worker.NewDefaultWorkerPool("cninode cleanup", 1, 1, zap.New(), context.Background()),
 		},
 	}
+	if err := mock.Reconciler.cleanupWorker.StartWorkerPool(mock.Reconciler.cleanupNodeResources); err != nil {
+		panic(err)
+	}
+	return mock
 }
 
 func TestCNINodeReconcile(t *testing.T) {
@@ -73,6 +84,8 @@ func TestCNINodeReconcile(t *testing.T) {
 		mockEC2API           *mock_api.MockEC2APIHelper
 		mockCNINode          *CNINodeMock
 	}
+	// cleanerDone synchronizes with the async cleanup worker before gomock verifies expectations.
+	cleanerDone := make(chan struct{}, 1)
 	tests := []struct {
 		name    string
 		args    args
@@ -152,7 +165,11 @@ func TestCNINodeReconcile(t *testing.T) {
 					assert.Equal(t, "i-1234567890", nodeID)
 					return f.mockResourceCleaner
 				}
-				f.mockResourceCleaner.EXPECT().DeleteLeakedResources().Times(1).Return(nil)
+				f.mockResourceCleaner.EXPECT().DeleteLeakedResources().Times(1).
+					DoAndReturn(func() error {
+						cleanerDone <- struct{}{}
+						return nil
+					})
 				f.mockFinalizerManager.EXPECT().
 					RemoveFinalizers(gomock.Any(), gomock.Any(), config.NodeTerminationFinalizer).
 					Return(nil)
@@ -161,6 +178,11 @@ func TestCNINodeReconcile(t *testing.T) {
 			asserts: func(res reconcile.Result, err error, cniNode *v1alpha1.CNINode) {
 				assert.NoError(t, err)
 				assert.Equal(t, res, reconcile.Result{})
+				select {
+				case <-cleanerDone:
+				case <-time.After(5 * time.Second):
+					t.Fatal("async cleanup job did not run")
+				}
 			},
 		},
 		{
@@ -245,6 +267,85 @@ func TestCNINodeReconcile(t *testing.T) {
 				assert.Equal(t, res, reconcile.Result{})
 			},
 		},
+		{
+			name: "keep the controller finalizer while another finalizer holds a replaced CNINode",
+			args: args{
+				mockNode: &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   mockName,
+						UID:    "uid-new",
+						Labels: map[string]string{config.NodeLabelOS: config.OSLinux},
+					},
+					Spec: corev1.NodeSpec{ProviderID: "aws:///us-west-2a/i-new"},
+				},
+				mockCNINode: &v1alpha1.CNINode{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              mockName,
+						Labels:            map[string]string{config.NodeLabelOS: config.OSLinux},
+						OwnerReferences:   []metav1.OwnerReference{{Kind: "Node", Name: mockName, UID: "uid-old"}},
+						Finalizers:        []string{config.NodeTerminationFinalizer, "test.example/hold"},
+						DeletionTimestamp: &metav1.Time{Time: metav1.Now().Time},
+					},
+					Spec: v1alpha1.CNINodeSpec{
+						Features: []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}},
+					},
+				},
+			},
+			asserts: func(res reconcile.Result, err error, cniNode *v1alpha1.CNINode) {
+				assert.NoError(t, err)
+				assert.Equal(t, reconcile.Result{}, res)
+				assert.Equal(t, []string{config.NodeTerminationFinalizer, "test.example/hold"}, cniNode.Finalizers)
+				assert.Equal(t, []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}, cniNode.Spec.Features)
+			},
+		},
+		{
+			// After EC2 private-IP reuse, GC deletes the old instance's CNINode while a replacement Node with the same
+			// name exists. Do not clean the replacement's resources; recreate the
+			// CNINode with its features for the current Node.
+			name: "verify CNINode of a replaced instance is recreated without cleanup",
+			args: args{
+				mockNode: &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   mockName,
+						UID:    "uid-new",
+						Labels: map[string]string{config.NodeLabelOS: config.OSLinux},
+					},
+					Spec: corev1.NodeSpec{ProviderID: "aws:///us-west-2a/i-new"},
+				},
+				mockCNINode: &v1alpha1.CNINode{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              mockName,
+						Labels:            map[string]string{config.NodeLabelOS: config.OSLinux},
+						OwnerReferences:   []metav1.OwnerReference{{Kind: "Node", Name: mockName, UID: "uid-old"}},
+						Finalizers:        []string{config.NodeTerminationFinalizer},
+						DeletionTimestamp: &metav1.Time{Time: metav1.Now().Time},
+					},
+					Spec: v1alpha1.CNINodeSpec{
+						Tags: map[string]string{
+							config.NetworkInterfaceNodeIDKey: "i-0old",
+							"cost-center":                    "networking",
+						},
+						Features: []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}},
+					},
+				},
+			},
+			prepare: func(f *fields) {
+				r := &f.mockCNINode.Reconciler
+				r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
+				res, err := r.Reconcile(context.Background(), reconcileRequest)
+				assert.NoError(t, err)
+				assert.Positive(t, res.RequeueAfter)
+			},
+			asserts: func(res reconcile.Result, err error, cniNode *v1alpha1.CNINode) {
+				assert.NoError(t, err)
+				assert.Equal(t, res, reconcile.Result{})
+				assert.Equal(t, types.UID("uid-new"), cniNode.OwnerReferences[0].UID)
+				assert.Equal(t, []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}, cniNode.Spec.Features)
+				assert.Equal(t, []string{config.NodeTerminationFinalizer}, cniNode.Finalizers)
+				assert.Equal(t, "i-new", cniNode.Spec.Tags[config.NetworkInterfaceNodeIDKey])
+				assert.Equal(t, "networking", cniNode.Spec.Tags["cost-center"])
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -278,4 +379,223 @@ func TestCNINodeReconcile(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCNINodeReconcile_CreatesCNINodeForNode(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	node := mockNodeWithLabel.DeepCopy()
+	node.UID = "uid-current"
+	node.Spec.ProviderID = "aws:///us-west-2a/i-0bbb"
+	mock := NewCNINodeMock(ctrl, node)
+	mock.Reconciler.rememberPendingFeatures(&v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{Name: node.Name},
+		Spec: v1alpha1.CNINodeSpec{
+			Features: []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}},
+			Tags: map[string]string{
+				config.NetworkInterfaceNodeIDKey: "i-0aaa",
+				"team":                           "networking",
+			},
+		},
+	})
+
+	result, err := mock.Reconciler.Reconcile(context.Background(), reconcileRequest)
+	assert.NoError(t, err)
+	assert.Equal(t, reconcile.Result{}, result)
+
+	cniNode := &v1alpha1.CNINode{}
+	assert.NoError(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, cniNode))
+	assert.Len(t, cniNode.OwnerReferences, 1)
+	assert.Equal(t, node.UID, cniNode.OwnerReferences[0].UID)
+	assert.Equal(t, []string{config.NodeTerminationFinalizer}, cniNode.Finalizers)
+	assert.Equal(t, mockClusterName, cniNode.Spec.Tags[config.VPCCNIClusterNameKey])
+	assert.Equal(t, "i-0bbb", cniNode.Spec.Tags[config.NetworkInterfaceNodeIDKey])
+	assert.Equal(t, "networking", cniNode.Spec.Tags["team"])
+	assert.Equal(t, []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}, cniNode.Spec.Features)
+	assert.Empty(t, mock.Reconciler.pendingFeaturesFor(node.Name))
+}
+
+func TestCNINodeReconcile_TakesOverLiveCNINodeOfReplacedNode(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	node := mockNodeWithLabel.DeepCopy()
+	node.UID = "uid-current"
+	node.Spec.ProviderID = "aws:///us-west-2a/i-current"
+	cniNode := &v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: node.Name, UID: "cninode-live",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: node.Name, UID: "uid-replaced"}},
+		},
+		Spec: v1alpha1.CNINodeSpec{
+			Features: []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}},
+			Tags:     map[string]string{config.NetworkInterfaceNodeIDKey: "i-replaced"},
+		},
+	}
+	mock := NewCNINodeMock(ctrl, node, cniNode)
+
+	result, err := mock.Reconciler.Reconcile(context.Background(), reconcileRequest)
+	assert.NoError(t, err)
+	assert.Equal(t, reconcile.Result{}, result)
+
+	actual := &v1alpha1.CNINode{}
+	assert.NoError(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, actual))
+	assert.Equal(t, node.UID, actual.OwnerReferences[0].UID)
+	assert.Equal(t, cniNode.UID, actual.UID)
+	assert.Equal(t, cniNode.Spec.Features, actual.Spec.Features)
+	assert.Equal(t, "i-current", actual.Spec.Tags[config.NetworkInterfaceNodeIDKey])
+}
+
+func TestCNINodeReconcile_RefreshesFeaturesBeforeReplacement(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	node := mockNodeWithLabel.DeepCopy()
+	node.UID = "uid-current"
+	node.Spec.ProviderID = "aws:///us-west-2a/i-current"
+	cniNode := &v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              node.Name,
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "Node", Name: node.Name, UID: "uid-replaced"}},
+			Finalizers:        []string{config.NodeTerminationFinalizer},
+			DeletionTimestamp: &metav1.Time{Time: time.Now()},
+		},
+	}
+	mock := NewCNINodeMock(ctrl, node, cniNode)
+	finalizers := mock_k8s.NewMockFinalizerManager(ctrl)
+	mock.Reconciler.finalizerManager = finalizers
+	finalizers.EXPECT().
+		RemoveFinalizers(gomock.Any(), gomock.Any(), config.NodeTerminationFinalizer).
+		DoAndReturn(func(_ context.Context, object client.Object, _ ...string) error {
+			object.(*v1alpha1.CNINode).Spec.Features = []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}
+			return nil
+		})
+	ctx := context.Background()
+	result, err := mock.Reconciler.Reconcile(ctx, reconcileRequest)
+	assert.NoError(t, err)
+	assert.Positive(t, result.RequeueAfter)
+	cniNode.Finalizers = nil
+	assert.NoError(t, mock.Reconciler.Client.Update(ctx, cniNode))
+	assert.NoError(t, mock.Reconciler.Delete(ctx, node))
+	node.UID = "next-owner"
+	node.ResourceVersion = ""
+	assert.NoError(t, mock.Reconciler.Create(ctx, node))
+	_, err = mock.Reconciler.Reconcile(ctx, reconcileRequest)
+	assert.NoError(t, err)
+
+	actual := &v1alpha1.CNINode{}
+	assert.NoError(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, actual))
+	assert.Equal(t, node.UID, actual.OwnerReferences[0].UID)
+	assert.Equal(t, []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}, actual.Spec.Features)
+}
+
+func TestCNINodeReconcile_WaitsForProviderIDBeforeCopyingInstanceIDTag(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	node := mockNodeWithLabel.DeepCopy()
+	node.UID = "uid-current"
+	mock := NewCNINodeMock(ctrl, node)
+	mock.Reconciler.rememberPendingFeatures(&v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{Name: node.Name},
+		Spec: v1alpha1.CNINodeSpec{
+			Tags: map[string]string{config.NetworkInterfaceNodeIDKey: "i-replaced"},
+		},
+	})
+
+	result, err := mock.Reconciler.Reconcile(context.Background(), reconcileRequest)
+	// A bounded requeue, not an error: the Node watch is Create-only, so the providerID update never wakes the
+	// reconciler, and the workqueue error backoff would stretch the retry toward its 1000 s cap.
+	assert.NoError(t, err)
+	assert.Equal(t, reconcile.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, result)
+	assert.Error(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, &v1alpha1.CNINode{}))
+}
+
+func TestCNINodeReconcilerPendingFeatures(t *testing.T) {
+	reconciler := &CNINodeReconciler{}
+	features := []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}
+
+	reconciler.rememberPendingFeatures(&v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Spec:       v1alpha1.CNINodeSpec{Features: features},
+	})
+	features[0].Name = v1alpha1.CustomNetworking
+
+	assert.Equal(t, []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}},
+		reconciler.pendingFeaturesFor("node-a").features)
+	reconciler.clearPendingFeatures("node-a")
+	assert.Empty(t, reconciler.pendingFeaturesFor("node-a"))
+}
+
+func TestCNINodeReconcilerPendingFeaturesSweepsExpiredEntries(t *testing.T) {
+	reconciler := &CNINodeReconciler{
+		pendingFeatures: map[string]cachedCNINodeState{
+			"expired-node": {createdAt: time.Now().Add(-pendingFeaturesTTL - time.Second)},
+		},
+	}
+
+	reconciler.rememberPendingFeatures(&v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{Name: "current-node"},
+	})
+
+	assert.NotContains(t, reconciler.pendingFeatures, "expired-node")
+	assert.Contains(t, reconciler.pendingFeatures, "current-node")
+}
+
+func TestCNINodeReconcile_AutoModeNodeDoesNotCreateCNINode(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	node := mockNodeWithLabel.DeepCopy()
+	node.Labels[utils.AutoComputeTypeLabelKey] = utils.AutoComputeTypeLabelValue
+	mock := NewCNINodeMock(ctrl, node)
+
+	result, err := mock.Reconciler.Reconcile(context.Background(), reconcileRequest)
+	assert.NoError(t, err)
+	assert.Equal(t, reconcile.Result{}, result)
+	assert.Error(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, &v1alpha1.CNINode{}))
+}
+
+func TestSkipCNINodeCreationForTerminatingNode(t *testing.T) {
+	node := mockNodeWithLabel.DeepCopy()
+	now := metav1.Now()
+	node.DeletionTimestamp = &now
+	node.Finalizers = []string{"example.com/hold"}
+	r := &NewCNINodeMock(gomock.NewController(t), node).Reconciler
+	_, err := r.Reconcile(context.Background(), reconcileRequest)
+	assert.NoError(t, err)
+	assert.True(t, apierrors.IsNotFound(r.Get(context.Background(), reconcileRequest.NamespacedName, &v1alpha1.CNINode{})))
+}
+
+func TestCNINodeReconcile_PreservesSpecDuringRepair(t *testing.T) {
+	ctx := t.Context()
+	node := mockNodeWithLabel.DeepCopy()
+	node.UID = "uid-current"
+	node.Spec.ProviderID = "aws:///us-west-2a/i-current"
+	original := &v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: node.Name, UID: "cninode-before",
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(node, corev1.SchemeGroupVersion.WithKind("Node"))},
+			Finalizers:      []string{config.NodeTerminationFinalizer},
+		},
+		Spec: v1alpha1.CNINodeSpec{
+			Features:  []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}, {Name: v1alpha1.CustomNetworking, Value: "zone-a"}},
+			Tags:      map[string]string{config.VPCCNIClusterNameKey: mockClusterName, "team": "networking"},
+			ManagedBy: v1alpha1.ManagedByVPCResourceController,
+		},
+	}
+	r := &NewCNINodeMock(gomock.NewController(t), node, original).Reconciler
+	r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
+	require.NoError(t, r.Delete(ctx, original))
+	_, err := r.Reconcile(ctx, reconcileRequest)
+	require.NoError(t, err)
+	actual := &v1alpha1.CNINode{}
+	require.True(t, apierrors.IsNotFound(r.Get(ctx, reconcileRequest.NamespacedName, actual)))
+	_, err = r.Reconcile(ctx, reconcileRequest)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, reconcileRequest.NamespacedName, actual))
+	assert.True(t, metav1.IsControlledBy(actual, node))
+	assert.Equal(t, original.Spec, actual.Spec)
+	assert.Empty(t, r.pendingFeaturesFor(node.Name))
 }

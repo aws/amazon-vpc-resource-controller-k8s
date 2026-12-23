@@ -46,7 +46,7 @@ type Pool interface {
 	GetAssignedResource(requesterID string) (resourceID string, ownsResource bool)
 	UpdatePool(job *worker.WarmPoolJob, didSucceed bool, prefixAvailable bool) (shouldReconcile bool)
 	ReSync(resources []string)
-	ReconcilePool() *worker.WarmPoolJob
+	worker.WarmPool
 	ProcessCoolDownQueue() bool
 	SetToDraining() *worker.WarmPoolJob
 	SetToActive(warmPoolConfig *config.WarmPoolConfig) *worker.WarmPoolJob
@@ -416,6 +416,12 @@ func (p *pool) ReconcilePool() *worker.WarmPoolJob {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
+	job := p.reconcilePoolLocked()
+	job.Pool = p
+	return job
+}
+
+func (p *pool) reconcilePoolLocked() *worker.WarmPoolJob {
 	// Total created resources includes all the resources for the instance that are not yet deleted
 	numWarmResources := numResourcesFromMap(p.warmResources)
 	totalCreatedResources := numWarmResources + len(p.usedResources) + len(p.coolDownQueue) +

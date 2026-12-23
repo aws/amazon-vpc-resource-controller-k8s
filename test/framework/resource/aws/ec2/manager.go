@@ -461,3 +461,90 @@ func (d *Manager) ReCreateSG(securityGroupName string, ctx context.Context) (str
 	}
 	return groupID, nil
 }
+
+// RunInstanceWithPrivateIP launches one instance from the launch template with the given primary private IP and
+// returns its ID. It retries while EC2 still holds the IP for a terminating instance, so a caller can take over the
+// private IP, and with it the node name, of an instance it just terminated.
+func (d *Manager) RunInstanceWithPrivateIP(
+	ctx context.Context,
+	launchTemplate ec2types.LaunchTemplateSpecification,
+	instanceType ec2types.InstanceType,
+	subnetID string,
+	privateIP string,
+	tags []ec2types.Tag,
+) (string, error) {
+	input := &ec2.RunInstancesInput{
+		LaunchTemplate:   &launchTemplate,
+		InstanceType:     instanceType,
+		MinCount:         aws.Int32(1),
+		MaxCount:         aws.Int32(1),
+		SubnetId:         aws.String(subnetID),
+		PrivateIpAddress: aws.String(privateIP),
+	}
+	if len(tags) > 0 {
+		input.TagSpecifications = []ec2types.TagSpecification{{ResourceType: ec2types.ResourceTypeInstance, Tags: tags}}
+	}
+
+	var instanceID string
+	var lastErr error
+	err := wait.PollUntilContextTimeout(ctx, utils.PollIntervalShort, utils.PrivateIPReleaseTimeout, true,
+		func(ctx context.Context) (bool, error) {
+			out, err := d.ec2Client.RunInstances(ctx, input)
+			if err != nil {
+				var apiErr smithy.APIError
+				if errors.As(err, &apiErr) && apiErr.ErrorCode() == "InvalidIPAddress.InUse" {
+					lastErr = err
+					return false, nil
+				}
+				return false, err
+			}
+			if len(out.Instances) == 0 {
+				return false, fmt.Errorf("RunInstances returned no instances")
+			}
+			instanceID = aws.ToString(out.Instances[0].InstanceId)
+			return true, nil
+		})
+	if wait.Interrupted(err) && lastErr != nil {
+		return "", fmt.Errorf("launching an instance with private IP %s: %w", privateIP, lastErr)
+	}
+	return instanceID, err
+}
+
+// GetAvailableNetworkInterfacesByInstanceTag returns the IDs of available ENIs in the VPC tagged as belonging
+// to the given instance.
+func (d *Manager) GetAvailableNetworkInterfacesByInstanceTag(
+	ctx context.Context,
+	tagKey string,
+	instanceID string,
+) ([]string, error) {
+	out, err := d.ec2Client.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{
+		Filters: []ec2types.Filter{
+			{Name: aws.String("tag:" + tagKey), Values: []string{instanceID}},
+			{Name: aws.String("status"), Values: []string{string(ec2types.NetworkInterfaceStatusAvailable)}},
+			{Name: aws.String("vpc-id"), Values: []string{d.vpcID}},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var eniIDs []string
+	for _, eni := range out.NetworkInterfaces {
+		eniIDs = append(eniIDs, aws.ToString(eni.NetworkInterfaceId))
+	}
+	return eniIDs, nil
+}
+
+// NetworkInterfaceExists reports whether the ENI still exists.
+func (d *Manager) NetworkInterfaceExists(ctx context.Context, eniID string) (bool, error) {
+	_, err := d.ec2Client.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{
+		NetworkInterfaceIds: []string{eniID},
+	})
+	if err != nil {
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "InvalidNetworkInterfaceID.NotFound" {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}

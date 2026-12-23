@@ -14,7 +14,9 @@
 package cninode_test
 
 import (
+	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"testing"
 
@@ -38,14 +40,21 @@ type suiteNodeDetails struct {
 }
 
 var (
+	expectedASGARN      = flag.String("cninode-expected-asg-arn", "", "require this preflighted Auto Scaling group before scaling")
 	frameWork           *framework.Framework
 	suiteASGName        string
 	suiteASGDesiredSize int32
 	suiteNodeInstanceID string
 	suiteNodeName       string
+	// suiteNodeInAutoScalingGroup is false once the IP reuse specs replace the suite instance with one they launched
+	suiteNodeInAutoScalingGroup = true
 )
 
 var _ = SynchronizedBeforeSuite(func(ctx SpecContext) []byte {
+	if *leaderGap {
+		Expect(*cniNodeAutoScalingGroupName).NotTo(BeEmpty())
+		Expect(*expectedASGARN).NotTo(BeEmpty(), "use scripts/test/run-cninode-reuse.sh for the IPv6 leader gap")
+	}
 	initializeFramework()
 
 	nodeList, err := frameWork.NodeManager.GetNodesWithOSContext(ctx, config.OSLinux)
@@ -60,6 +69,9 @@ var _ = SynchronizedBeforeSuite(func(ctx SpecContext) []byte {
 	asg, err := frameWork.AutoScalingManager.DescribeAutoScalingGroup(ctx, asgName)
 	Expect(err).ToNot(HaveOccurred())
 	Expect(asg).To(HaveLen(1))
+	if *expectedASGARN != "" {
+		Expect(aws.ToString(asg[0].AutoScalingGroupARN)).To(Equal(*expectedASGARN))
+	}
 	Expect(asg[0].DesiredCapacity).ToNot(BeNil())
 	Expect(asg[0].MaxSize).ToNot(BeNil())
 
@@ -144,11 +156,7 @@ var _ = SynchronizedAfterSuite(func() {}, func(ctx SpecContext) {
 			suiteNodeInstanceID,
 			suiteNodeName,
 		)
-		terminateErr = frameWork.AutoScalingManager.TerminateInstanceInAutoScalingGroup(
-			ctx,
-			suiteNodeInstanceID,
-			true,
-		)
+		terminateErr = terminateSuiteInstance(ctx)
 	}
 	restoreErr := frameWork.AutoScalingManager.UpdateAutoScalingGroup(
 		ctx,
@@ -170,6 +178,14 @@ func initializeFramework() {
 		By("creating a framework")
 		frameWork = framework.New(framework.GlobalOptions)
 	}
+}
+
+// terminateSuiteInstance terminates the suite instance, through its Auto Scaling group while it is still a member.
+func terminateSuiteInstance(ctx context.Context) error {
+	if suiteNodeInAutoScalingGroup {
+		return frameWork.AutoScalingManager.TerminateInstanceInAutoScalingGroup(ctx, suiteNodeInstanceID, true)
+	}
+	return frameWork.EC2Manager.TerminateInstances(suiteNodeInstanceID)
 }
 
 func suiteNode() *v1.Node {

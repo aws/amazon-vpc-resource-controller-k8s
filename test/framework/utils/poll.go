@@ -27,4 +27,8 @@ const (
 	// time takes much longer, so have higher timeout for Windows Pod to be Ready
 	WindowsPodsCreationTimeout = 240 * time.Second
 	WindowsPodsDeletionTimeout = 60 * time.Second
+	// PrivateIPReleaseTimeout is how long to wait for EC2 to free a terminated
+	// instance's primary private IP so a new instance can take it over. EC2 holds
+	// the IP anywhere from seconds to minutes, routinely over two minutes.
+	PrivateIPReleaseTimeout = 5 * time.Minute
 )

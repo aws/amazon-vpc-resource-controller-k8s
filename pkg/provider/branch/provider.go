@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -66,11 +67,7 @@ const (
 	RestoredNodeCheckRatePerSecond = 3
 	restoredNodeCheckBurst         = 1
 	preparationRetryPeriod         = time.Second
-	// deletedNodeHoldPeriod bounds how long DeleteNode keeps an unprepared restored trunk with queued branch ENIs,
-	// so the delete-queue job can prepare and drain it once EC2 answers again.
-	deletedNodeHoldPeriod      = 10 * time.Minute
-	deletedNodeRetryPeriod     = 30 * time.Second
-	checkpointClearRetryPeriod = 30 * time.Second
+	checkpointClearRetryPeriod     = 30 * time.Second
 )
 
 var (
@@ -98,6 +95,16 @@ var (
 		},
 	)
 
+	// Visibility, not an error: it also fires when a controller restart overlaps node scale-in, and the dropped
+	// trunk's queued branch ENIs are still cleaned, by the cluster ENI cleaner on its 30-minute schedule.
+	unpreparedTrunkDroppedCount = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "unprepared_trunk_dropped_total",
+			Help: "Unprepared restored trunks dropped at node deletion with branch ENIs still queued; " +
+				"the cluster ENI cleaner deletes those ENIs",
+		},
+	)
+
 	deleteQueueRequeueRequest = ctrl.Result{RequeueAfter: time.Second * 30, Requeue: true}
 
 	// NodeDeleteRequeueRequestDelay represents the time after which the resources belonging to a node will be cleaned
@@ -106,18 +113,22 @@ var (
 
 	prometheusRegistered = false
 
-	ErrTrunkExistInCache = fmt.Errorf("trunk eni already exist in cache")
-	ErrTrunkNotInCache   = fmt.Errorf("trunk eni not present in cache")
+	ErrMissingInstanceID = errors.New("instance ID is required")
 )
+
+type trunkRegistration struct {
+	nodeName string
+	trunk    trunk.TrunkENI
+}
 
 // branchENIProvider provides branch ENI to all nodes that support Trunk network interface
 type branchENIProvider struct {
 	// log is the logger initialized with branch eni provider value
 	log logr.Logger
 	// lock to prevent concurrent writes to the trunk eni map
-	lock sync.RWMutex
-	// trunkENICache is the map of node name to the trunk ENI
-	trunkENICache map[string]trunk.TrunkENI
+	lock             sync.RWMutex
+	trunksByInstance map[string]trunkRegistration
+	trunksByNode     map[string][]trunk.TrunkENI
 	// workerPool is the worker pool and queue for submitting async job
 	workerPool worker.Worker
 	// apiWrapper
@@ -125,9 +136,6 @@ type branchENIProvider struct {
 	conditions condition.Conditions
 	ctx        context.Context
 	checker    healthz.Checker
-	// heldDeletes records when DeleteNode first kept each node's trunk for its pending deletions.
-	heldDeletesLock sync.Mutex
-	heldDeletes     map[string]time.Time
 }
 
 // NewBranchENIProvider returns the Branch ENI Provider for all nodes across the cluster
@@ -138,12 +146,13 @@ func NewBranchENIProvider(logger logr.Logger, wrapper api.Wrapper,
 	trunk.PrometheusRegister()
 
 	provider := &branchENIProvider{
-		apiWrapper:    wrapper,
-		log:           logger,
-		workerPool:    worker,
-		trunkENICache: make(map[string]trunk.TrunkENI),
-		conditions:    conditions,
-		ctx:           ctx,
+		apiWrapper:       wrapper,
+		log:              logger,
+		workerPool:       worker,
+		trunksByInstance: make(map[string]trunkRegistration),
+		trunksByNode:     make(map[string][]trunk.TrunkENI),
+		conditions:       conditions,
+		ctx:              ctx,
 	}
 	provider.checker = provider.check()
 	return provider
@@ -155,9 +164,10 @@ func prometheusRegister() {
 		metrics.Registry.MustRegister(
 			branchProviderOperationsErrCount,
 			branchProviderOperationLatency,
-			cniNodeCheckpointPersistErrCount)
+			cniNodeCheckpointPersistErrCount,
+			unpreparedTrunkDroppedCount)
 		// Expose the series the metrics agent reads at 0, so a scraper that baselines a new family keeps the first error.
-		for _, operation := range []string{"prepare_trunk_for_allocation", "drop_unprepared_trunk"} {
+		for _, operation := range []string{"prepare_trunk_for_allocation"} {
 			branchProviderOperationsErrCount.WithLabelValues(operation)
 		}
 
@@ -175,6 +185,10 @@ func timeSinceSeconds(start time.Time) float64 {
 func (b *branchENIProvider) InitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
 	log := b.log.WithValues("nodeName", nodeName)
+	instanceID := instance.InstanceID()
+	if instanceID == "" {
+		return fmt.Errorf("initializing trunk for %s: %w", nodeName, ErrMissingInstanceID)
+	}
 	trunkENI := trunk.NewTrunkENI(log, instance, b.apiWrapper.EC2API)
 
 	// Initialize the Trunk ENI
@@ -213,16 +227,10 @@ func (b *branchENIProvider) InitResource(instance ec2.EC2Instance) error {
 		return fmt.Errorf("initializing trunk, %w", err)
 	}
 	branchProviderOperationLatency.WithLabelValues(operationInitTrunk, "1").Observe(timeSinceSeconds(start))
-	// Add the Trunk ENI to cache if it does not already exist
-	if err := b.addTrunkToCache(nodeName, trunkENI); err != nil {
-		if err != ErrTrunkExistInCache {
-			branchProviderOperationsErrCount.WithLabelValues("add_trunk_to_cache").Inc()
-			return err
-		}
-	}
+	b.addTrunkToCache(nodeName, trunkENI)
 	// A failed write only disables fast restore on the next controller restart.
 	b.persistCNINodeCheckpoint(nodeName, instance, trunkENI)
-	b.SubmitAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(nodeName))
+	b.SubmitAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(nodeName, instanceID))
 	b.log.Info("initialized the resource provider successfully")
 	utils.SendNodeEventWithNodeName(b.apiWrapper.K8sAPI, nodeName, utils.NodeTrunkInitiatedReason, "The node has trunk interface initialized successfully", v1.EventTypeNormal, b.log)
 	return nil
@@ -258,8 +266,11 @@ func (b *branchENIProvider) prepareTrunkForAllocation(
 		}
 		return err
 	}
-	if current, present := b.getTrunkFromCache(nodeName); instance != nil && present && current == trunkENI {
-		b.persistCNINodeCheckpoint(nodeName, instance, trunkENI)
+	if instance != nil {
+		current, present := b.getTrunkFromCache(nodeName)
+		if present && current == trunkENI {
+			b.persistCNINodeCheckpoint(nodeName, instance, trunkENI)
+		}
 	}
 	return nil
 }
@@ -269,9 +280,15 @@ func (b *branchENIProvider) prepareTrunkForAllocation(
 // leading to all the pod events to be ignored since the node has been de initialized and hence leaking branch ENs.
 func (b *branchENIProvider) DeInitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
+	trunkENI, registered := b.getRegisteredTrunk(nodeName, instance.InstanceID())
+	if !registered {
+		// Nothing is cached for this registration, so the delayed delete would have nothing to do.
+		return nil
+	}
 	b.log.Info("will clean up resources later to allow pods to be evicted first",
 		"node name", nodeName, "cleanup after", NodeDeleteRequeueRequestDelay)
-	b.workerPool.SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(nodeName), NodeDeleteRequeueRequestDelay)
+	b.workerPool.SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(nodeName, instance.InstanceID(), trunkENI),
+		NodeDeleteRequeueRequestDelay)
 	return nil
 }
 
@@ -295,33 +312,39 @@ func (b *branchENIProvider) ProcessAsyncJob(job interface{}) (ctrl.Result, error
 	case worker.OperationDeleted:
 		return b.DeleteBranchUsedByPods(onDemandJob.NodeName, onDemandJob.UID)
 	case worker.OperationProcessDeleteQueue:
-		return b.ProcessDeleteQueue(onDemandJob.NodeName)
+		if onDemandJob.InstanceID == "" {
+			return ctrl.Result{}, ErrMissingInstanceID
+		}
+		return b.ProcessDeleteQueue(onDemandJob.NodeName, onDemandJob.InstanceID)
 	case worker.OperationDeleteNode:
-		return b.DeleteNode(onDemandJob.NodeName)
+		expected, _ := onDemandJob.Trunk.(trunk.TrunkENI)
+		return b.DeleteNode(onDemandJob.NodeName, onDemandJob.InstanceID, expected)
 	case worker.OperationClearCheckpoint:
-		return b.clearCheckpoint(onDemandJob.NodeName)
+		return b.clearCheckpoint(onDemandJob.NodeName, onDemandJob.InstanceID)
 	}
 
 	return ctrl.Result{}, fmt.Errorf("unsupported operation type")
 }
 
-// DeleteNode deletes all the cached branch ENIs associated with the trunk and removes the trunk from the cache.
-func (b *branchENIProvider) DeleteNode(nodeName string) (ctrl.Result, error) {
-	trunkENI, isPresent := b.getTrunkFromCache(nodeName)
-	if !isPresent {
-		return ctrl.Result{}, fmt.Errorf("failed to find node %s", nodeName)
+func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string, expected trunk.TrunkENI) (ctrl.Result, error) {
+	if instanceID == "" {
+		return ctrl.Result{}, ErrMissingInstanceID
 	}
-	if b.holdForPendingDeletions(nodeName, trunkENI) {
-		return ctrl.Result{RequeueAfter: deletedNodeRetryPeriod, Requeue: true}, nil
+	trunkENI := b.removeTrunkIfCurrent(nodeName, instanceID, expected)
+	if trunkENI == nil {
+		return ctrl.Result{}, nil
 	}
 
-	// At this point, the finalizer routine should have deleted all available branch ENIs
-	// Any leaked ENIs will be deleted by the periodic cleanup routine if cluster is active
-	// remove trunk from cache and de-initializer the resource provider
-	b.removeTrunkFromCache(nodeName)
+	if trunkENI.NeedsPreparation() && trunkENI.HasPendingDeletions() {
+		// The queued ENIs are cleaned, only on the cluster ENI cleaner's hour-scale schedule instead of by this
+		// controller.
+		unpreparedTrunkDroppedCount.Inc()
+		b.log.Info("dropping an unprepared trunk with queued branch ENIs, the cluster ENI cleaner will delete them",
+			"node", nodeName, "instance", instanceID)
+	}
 	// Preparation persists only while its trunk is cached; a re-managed node must cold-init, as no sweep covers it.
-	if result, _ := b.clearCheckpoint(nodeName); result.Requeue {
-		b.workerPool.SubmitJobAfter(worker.NewOnDemandClearCheckpointJob(nodeName), result.RequeueAfter)
+	if result, _ := b.clearCheckpoint(nodeName, instanceID); result.Requeue {
+		b.workerPool.SubmitJobAfter(worker.NewOnDemandClearCheckpointJob(nodeName, instanceID), result.RequeueAfter)
 	}
 
 	b.log.Info("de-initialized resource provider successfully", "nodeName", nodeName)
@@ -329,50 +352,16 @@ func (b *branchENIProvider) DeleteNode(nodeName string) (ctrl.Result, error) {
 	return ctrl.Result{}, nil
 }
 
-// holdForPendingDeletions reports whether DeleteNode should keep the trunk cached for a while. An unprepared restored
-// trunk deletes nothing, so dropping it with queued branch ENIs would leave them behind; while it stays cached, the
-// delete-queue job prepares it and deletes them once EC2 answers. The hold is bounded, and ends as soon as the Node
-// exists again, so a node that comes back is handled as before.
-func (b *branchENIProvider) holdForPendingDeletions(nodeName string, trunkENI trunk.TrunkENI) bool {
-	pending := trunkENI.NeedsPreparation() && trunkENI.HasPendingDeletions()
-	if pending {
-		_, err := b.apiWrapper.K8sAPI.GetNode(nodeName)
-		pending = err != nil
-	}
-
-	b.heldDeletesLock.Lock()
-	defer b.heldDeletesLock.Unlock()
-	if !pending {
-		delete(b.heldDeletes, nodeName)
-		return false
-	}
-	if b.heldDeletes == nil {
-		b.heldDeletes = make(map[string]time.Time)
-	}
-	heldSince, held := b.heldDeletes[nodeName]
-	if !held {
-		b.heldDeletes[nodeName] = time.Now()
-		b.log.Info("keeping the restored trunk of a removed node until its queued branch ENIs are deleted",
-			"node", nodeName, "for at most", deletedNodeHoldPeriod)
-		return true
-	}
-	if time.Since(heldSince) < deletedNodeHoldPeriod {
-		return true
-	}
-	delete(b.heldDeletes, nodeName)
-	branchProviderOperationsErrCount.WithLabelValues("drop_unprepared_trunk").Inc()
-	b.log.Error(fmt.Errorf("trunk still unprepared after %v", deletedNodeHoldPeriod),
-		"dropping a removed node's trunk with queued branch ENIs", "node", nodeName)
-	return false
-}
-
 // clearCheckpoint drops a removed node's CNINode network state so a node managed again cold-inits, and asks to be
 // retried while the clear fails. It stops once the node is managed again, as that node wrote a fresh checkpoint.
-func (b *branchENIProvider) clearCheckpoint(nodeName string) (ctrl.Result, error) {
-	if _, managed := b.getTrunkFromCache(nodeName); managed {
+func (b *branchENIProvider) clearCheckpoint(nodeName, instanceID string) (ctrl.Result, error) {
+	if instanceID == "" {
+		return ctrl.Result{}, ErrMissingInstanceID
+	}
+	if _, managed := b.getRegisteredTrunk(nodeName, instanceID); managed {
 		return ctrl.Result{}, nil
 	}
-	if err := b.apiWrapper.K8sAPI.ClearCNINodeCheckpoint(nodeName); err != nil && !apierrors.IsNotFound(err) {
+	if err := b.apiWrapper.K8sAPI.ClearCNINodeCheckpoint(nodeName, instanceID); err != nil && !apierrors.IsNotFound(err) {
 		cniNodeCheckpointPersistErrCount.Inc()
 		b.log.Error(err, "failed to clear the CNINode checkpoint, will retry", "node", nodeName)
 		return ctrl.Result{RequeueAfter: checkpointClearRetryPeriod, Requeue: true}, nil
@@ -387,7 +376,7 @@ func (b *branchENIProvider) UpdateResourceCapacity(instance ec2.EC2Instance) err
 	capacity := vpc.Limits[instanceType].BranchInterface
 
 	if capacity != 0 {
-		err := b.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instanceName, config.ResourceNamePodENI, capacity)
+		err := b.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instanceName, instance.InstanceID(), config.ResourceNamePodENI, capacity)
 		if err != nil {
 			branchProviderOperationsErrCount.WithLabelValues("advertise_capacity").Inc()
 			return err
@@ -419,23 +408,31 @@ func (b *branchENIProvider) ReconcileNode(nodeName string) bool {
 	return foundLeakedENI
 }
 
-// ProcessDeleteQueue removes cooled down ENIs associated with a trunk for a given node
-func (b *branchENIProvider) ProcessDeleteQueue(nodeName string) (ctrl.Result, error) {
-	trunkENI, isPresent := b.getTrunkFromCache(nodeName)
+// ProcessDeleteQueue removes cooled down ENIs associated with a trunk for a given node instance.
+func (b *branchENIProvider) ProcessDeleteQueue(nodeName, instanceID string) (ctrl.Result, error) {
+	if instanceID == "" {
+		return ctrl.Result{}, ErrMissingInstanceID
+	}
+	trunkENI, isPresent := b.getRegisteredTrunk(nodeName, instanceID)
 	log := b.log.WithValues("node", nodeName)
 	if !isPresent {
 		log.Info("stopping the process delete queue job")
 		return ctrl.Result{}, nil
 	}
 	// Queued ENIs of a restored trunk wait for preparation, which must happen before the node is removed.
+	var err error
 	if trunkENI.NeedsPreparation() && trunkENI.HasPendingDeletions() {
-		if err := b.prepareTrunkForAllocation(nodeName, trunkENI); err != nil {
-			result, failed := preparationRetry(err)
-			if failed {
-				branchProviderOperationsErrCount.WithLabelValues("prepare_trunk_for_allocation").Inc()
-			}
-			return result, nil
+		err = b.prepareTrunkForAllocation(nodeName, trunkENI)
+	}
+	if current, _ := b.getRegisteredTrunk(nodeName, instanceID); current != trunkENI {
+		return ctrl.Result{}, nil
+	}
+	if err != nil {
+		result, failed := preparationRetry(err)
+		if failed {
+			branchProviderOperationsErrCount.WithLabelValues("prepare_trunk_for_allocation").Inc()
 		}
+		return result, nil
 	}
 	trunkENI.DeleteCooledDownENIs()
 	return deleteQueueRequeueRequest, nil
@@ -466,7 +463,7 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 	}
 
 	// Preparation can requeue this job every second, so run it before any API server read.
-	nodeName := pod.Spec.NodeName
+	nodeName, podUID := pod.Spec.NodeName, pod.UID
 	trunkENI, isPresent := b.getTrunkFromCache(nodeName)
 	if !isPresent {
 		// This should never happen
@@ -498,11 +495,9 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 		return ctrl.Result{}, nil
 	}
 
-	if pod.Spec.NodeName != nodeName {
-		// A pod with the same name was re-created on another node, so the prepared trunk is the wrong one.
-		b.log.Info("requeuing allocation as the cached pod was on another node",
-			"namespace", pod.Namespace, "name", pod.Name,
-			"preparedNode", nodeName, "currentNode", pod.Spec.NodeName)
+	// Both the pod and the node can be replaced under the same names during preparation.
+	current, _ := b.getTrunkFromCache(nodeName)
+	if pod.UID != podUID || pod.Spec.NodeName != nodeName || current != trunkENI {
 		return ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}, nil
 	}
 
@@ -545,6 +540,15 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 		return ctrl.Result{}, err
 	}
 
+	// The node can be replaced under the same name during the EC2 calls above; annotating the pod with
+	// branch ENIs on the replaced instance's trunk would blackhole its networking.
+	if current, _ := b.getTrunkFromCache(nodeName); current != trunkENI {
+		trunkENI.PushENIsToFrontOfDeleteQueue(pod, branchENIs)
+		b.log.Info("pushed the ENIs to the delete queue as the node was replaced during branch ENI creation",
+			"ENI/s", branchENIs)
+		return ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}, nil
+	}
+
 	start = time.Now()
 	// Annotate the pod with the created resources
 	err = b.apiWrapper.PodAPI.AnnotatePod(pod.Namespace, pod.Name, pod.UID,
@@ -571,66 +575,80 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 }
 
 func (b *branchENIProvider) DeleteBranchUsedByPods(nodeName string, UID string) (ctrl.Result, error) {
-	trunkENI, isPresent := b.getTrunkFromCache(nodeName)
-	if !isPresent {
-		// trunk cache is local map with lock. it shouldn't return not found error if trunk exists
-		// if the node's trunk is not found, we shouldn't retry
-		// worst case we rely on node based clean up goroutines to clean branch ENIs up
-		b.log.Info("failed to find trunk ENI for the node", "nodeName", nodeName)
-		return ctrl.Result{}, nil
-	}
+	// The Node informer may already point at a replacement or have no Node at all.
+	b.lock.RLock()
+	trunks := slices.Clone(b.trunksByNode[nodeName])
+	b.lock.RUnlock()
 
-	if trunkENI.PushBranchENIsToCoolDownQueue(UID) {
-		// The trunk is being prepared, so retry rather than hold one of the shared workers.
-		return ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}, nil
+	var retry ctrl.Result
+	for _, candidate := range trunks {
+		if candidate.PushBranchENIsToCoolDownQueue(UID) {
+			retry = ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}
+		}
 	}
-
-	return ctrl.Result{}, nil
+	return retry, nil
 }
 
-// addTrunkToCache adds the trunk eni to cache, if the trunk already exists an error is thrown
-func (b *branchENIProvider) addTrunkToCache(nodeName string, trunkENI trunk.TrunkENI) error {
+func (b *branchENIProvider) addTrunkToCache(nodeName string, trunkENI trunk.TrunkENI) {
+	instanceID := trunkENI.InstanceID()
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
-	log := b.log.WithValues("node", nodeName)
-
-	if _, ok := b.trunkENICache[nodeName]; ok {
-		branchProviderOperationsErrCount.WithLabelValues("add_to_cache").Inc()
-		log.Error(ErrTrunkExistInCache, "trunk already exist in cache")
-		return ErrTrunkExistInCache
+	// Replace any previous registration for this instance: a node re-initialized inside the delete window must
+	// supersede the old object so the delayed delete, keyed to that object, no-ops. InitTrunk rebuilds the used
+	// and queued branch state, so the fresh object fully replaces the old one.
+	if previous, ok := b.trunksByInstance[instanceID]; ok {
+		b.unindexTrunkLocked(previous)
 	}
-
-	b.trunkENICache[nodeName] = trunkENI
-	log.Info("trunk added to cache successfully")
-	return nil
+	b.trunksByInstance[instanceID] = trunkRegistration{nodeName, trunkENI}
+	b.trunksByNode[nodeName] = append(b.trunksByNode[nodeName], trunkENI)
 }
 
-// removeTrunkFromCache removes the trunk eni from cache for the given node name
-func (b *branchENIProvider) removeTrunkFromCache(nodeName string) {
+func (b *branchENIProvider) unindexTrunkLocked(old trunkRegistration) {
+	nodeName := old.nodeName
+	trunks := slices.DeleteFunc(b.trunksByNode[nodeName], func(t trunk.TrunkENI) bool { return t == old.trunk })
+	if len(trunks) == 0 {
+		delete(b.trunksByNode, nodeName)
+	} else {
+		b.trunksByNode[nodeName] = trunks
+	}
+}
+
+// removeTrunkIfCurrent removes the registration only while it still holds the exact trunk the delete was
+// scheduled for; a node re-initialized inside the delete window registered a fresh object that must survive.
+func (b *branchENIProvider) removeTrunkIfCurrent(nodeName, instanceID string, expected trunk.TrunkENI) trunk.TrunkENI {
+	if expected == nil {
+		return nil
+	}
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
-	log := b.log.WithValues("node", nodeName)
-
-	if _, ok := b.trunkENICache[nodeName]; !ok {
-		branchProviderOperationsErrCount.WithLabelValues("remove_from_cache").Inc()
-		// No need to propagate the error
-		log.Error(ErrTrunkNotInCache, "trunk doesn't exist in cache")
-		return
+	entry, ok := b.trunksByInstance[instanceID]
+	if !ok || entry.nodeName != nodeName || entry.trunk != expected {
+		return nil
 	}
-
-	delete(b.trunkENICache, nodeName)
-	log.Info("trunk removed from cache successfully")
+	b.unindexTrunkLocked(entry)
+	delete(b.trunksByInstance, instanceID)
+	return entry.trunk
 }
 
-// getTrunkFromCache returns the trunkENI form the cache for the given node name
-func (b *branchENIProvider) getTrunkFromCache(nodeName string) (trunkENI trunk.TrunkENI, present bool) {
+func (b *branchENIProvider) getRegisteredTrunk(nodeName, instanceID string) (trunk.TrunkENI, bool) {
 	b.lock.RLock()
 	defer b.lock.RUnlock()
 
-	trunkENI, present = b.trunkENICache[nodeName]
-	return
+	entry, ok := b.trunksByInstance[instanceID]
+	if !ok || entry.nodeName != nodeName {
+		return nil, false
+	}
+	return entry.trunk, true
+}
+
+func (b *branchENIProvider) getTrunkFromCache(nodeName string) (trunk.TrunkENI, bool) {
+	current, err := b.apiWrapper.K8sAPI.GetNode(nodeName)
+	if err != nil {
+		return nil, false
+	}
+	return b.getRegisteredTrunk(nodeName, utils.GetNodeInstanceID(current))
 }
 
 // GetPool is not supported for Branch ENI
@@ -661,10 +679,11 @@ func (b *branchENIProvider) Introspect() interface{} {
 	defer b.lock.RUnlock()
 
 	allResponse := make(map[string]trunk.IntrospectResponse)
+	responseKeys := make(map[string]struct{})
 
-	for nodeName, trunkENI := range b.trunkENICache {
-		response := trunkENI.Introspect()
-		allResponse[nodeName] = response
+	for instanceID, entry := range b.trunksByInstance {
+		response := entry.trunk.Introspect()
+		allResponse[introspectionKey(entry.nodeName, instanceID, responseKeys)] = response
 	}
 	return allResponse
 }
@@ -674,12 +693,22 @@ func (b *branchENIProvider) IntrospectSummary() interface{} {
 	defer b.lock.RUnlock()
 
 	allResponse := make(map[string]trunk.IntrospectSummaryResponse)
+	responseKeys := make(map[string]struct{})
 
-	for nodeName, trunkENI := range b.trunkENICache {
-		response := trunkENI.Introspect()
-		allResponse[nodeName] = changeToIntrospectSummary(response)
+	for instanceID, entry := range b.trunksByInstance {
+		response := entry.trunk.Introspect()
+		allResponse[introspectionKey(entry.nodeName, instanceID, responseKeys)] = changeToIntrospectSummary(response)
 	}
 	return allResponse
+}
+
+func introspectionKey(nodeName, instanceID string, responseKeys map[string]struct{}) string {
+	key := nodeName
+	if _, exists := responseKeys[key]; exists {
+		key = fmt.Sprintf("%s/%s", nodeName, instanceID)
+	}
+	responseKeys[key] = struct{}{}
+	return key
 }
 
 func changeToIntrospectSummary(details trunk.IntrospectResponse) trunk.IntrospectSummaryResponse {
@@ -692,10 +721,7 @@ func changeToIntrospectSummary(details trunk.IntrospectResponse) trunk.Introspec
 }
 
 func (b *branchENIProvider) IntrospectNode(nodeName string) interface{} {
-	b.lock.RLock()
-	defer b.lock.RUnlock()
-
-	trunkENI, found := b.trunkENICache[nodeName]
+	trunkENI, found := b.getTrunkFromCache(nodeName)
 	if !found {
 		return struct{}{}
 	}
