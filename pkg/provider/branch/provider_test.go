@@ -787,6 +787,8 @@ func TestBranchENIProvider_CreateAndAnnotateResources_PrepareFailureRequeuesAllo
 		"untyped failure": {prepareErr: MockError, wantAfter: preparationRetryPeriod, wantEvent: true},
 		"waiting":         {prepareErr: &trunk.PreparationDeferred{After: 8 * time.Second}, wantAfter: 8 * time.Second},
 		"failed attempt":  {prepareErr: &trunk.PreparationDeferred{After: 8 * time.Second, Err: MockError}, wantAfter: 8 * time.Second, wantEvent: true},
+		"terminated instance": {prepareErr: &trunk.PreparationDeferred{After: 8 * time.Second,
+			Err: fmt.Errorf("%w: instance i-mock", ec2.ErrInstanceTerminated)}, wantAfter: 8 * time.Second},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1073,6 +1075,9 @@ func TestBranchENIProvider_ProcessDeleteQueuePreparesARestoredTrunkWithQueuedENI
 		"waiting":              {pending: true, prepareErr: deferred, wantResult: k8sCtrl.Result{RequeueAfter: 4 * time.Second, Requeue: true}},
 		"failed attempt": {pending: true, prepareErr: &trunk.PreparationDeferred{After: 4 * time.Second, Err: MockError},
 			wantResult: k8sCtrl.Result{RequeueAfter: 4 * time.Second, Requeue: true}, wantFailures: 1},
+		"terminated instance": {pending: true,
+			prepareErr: &trunk.PreparationDeferred{After: 4 * time.Second, Err: fmt.Errorf("%w: instance i-mock", ec2.ErrInstanceTerminated)},
+			wantResult: k8sCtrl.Result{RequeueAfter: 4 * time.Second, Requeue: true}},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
