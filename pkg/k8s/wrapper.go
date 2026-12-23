@@ -15,6 +15,7 @@ package k8s
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"reflect"
 	"strconv"
@@ -350,6 +351,10 @@ func (k *k8sWrapper) patchCNINodeStatus(nodeName string, mutate func(*rcv1alpha1
 		)
 		if errors.IsConflict(err) {
 			useAPIReader = true
+		}
+		if errors.IsNotFound(err) {
+			// The Get above just succeeded, so this 404 is the /status endpoint, not the object.
+			return fmt.Errorf("status patch 404 for existing CNINode %s, the CRD likely lacks the status subresource: %w", nodeName, err)
 		}
 		return err
 	})
