@@ -78,6 +78,7 @@ var (
 	Windows        = PodType("Windows")
 	Linux          = PodType("Linux")
 	HostNetworking = PodType("HostNetworking")
+	MirrorPod      = PodType("MirrorPod")
 )
 
 func (i *PodMutationWebHook) Handle(_ context.Context, req admission.Request) admission.Response {
@@ -93,6 +94,8 @@ func (i *PodMutationWebHook) Handle(_ context.Context, req admission.Request) ad
 	i.InitializeEmptyFields(req, pod)
 
 	switch WhichPod(pod) {
+	case MirrorPod:
+		response = admission.Allowed("Mirror pod of a static pod, the kubelet runs the pod from its manifest")
 	case HostNetworking:
 		response = admission.Allowed("SGP not supported on Pod running on HostNetwork")
 	case Fargate:
@@ -110,6 +113,14 @@ func (i *PodMutationWebHook) Handle(_ context.Context, req admission.Request) ad
 
 // WhichPod returns the PodType, each PodType will be handled differently
 func WhichPod(pod *corev1.Pod) PodType {
+	// Ignore mirror pods. The kubelet creates them in the API server to represent static pods,
+	// which it runs from manifest files, so a mutation of the mirror pod never reaches the
+	// running pod. Mirror pods also cannot reference a ServiceAccount, which the SGP lookup
+	// requires. See https://github.com/aws/amazon-vpc-resource-controller-k8s/issues/351
+	if _, ok := pod.ObjectMeta.Annotations[corev1.MirrorPodAnnotationKey]; ok {
+		return MirrorPod
+	}
+
 	// Ignore pod that is scheduled on host network.
 	if pod.Spec.HostNetwork {
 		return HostNetworking
