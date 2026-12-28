@@ -15,11 +15,9 @@ package crds
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 	ec2API "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2/api"
@@ -27,13 +25,13 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
-	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/worker"
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -59,13 +57,7 @@ var (
 			Help: "The number of requests that failed when controller tried to recreate the CNINode",
 		},
 	)
-	errNodeInstanceIDMissing = fmt.Errorf("current Node instance ID is empty")
 )
-
-// nodeInstanceIDWaitPeriod bounds the wait for a Node that registered before its providerID was set: the Node watch
-// is Create-only, so the update that adds the ID never wakes the reconciler, and the workqueue error backoff would
-// otherwise stretch the retry toward its 1000 s cap.
-const nodeInstanceIDWaitPeriod = 10 * time.Second
 
 func prometheusRegister() {
 	prometheusRegistered = true
@@ -89,20 +81,15 @@ type CNINodeReconciler struct {
 	vpcId              string
 	finalizerManager   k8s.FinalizerManager
 	newResourceCleaner func(nodeID string, eC2Wrapper ec2API.EC2Wrapper, vpcID string) cleanup.ResourceCleaner
-	// cleanupWorker runs EC2 leaked-resource cleanup off the reconcile workers, so a scale-in burst with EC2
-	// throttling cannot block CNINode creation for joining nodes.
-	cleanupWorker     worker.Worker
-	pendingFeatures   map[string]cachedCNINodeState
-	pendingFeaturesMu sync.Mutex
+	// handoffs holds, per node name, the cniNodeHandoff of a CNINode finalized while its Node exists
+	handoffs sync.Map
 }
 
-const pendingFeaturesTTL = 5 * time.Minute
-
-type cachedCNINodeState struct {
-	features  []v1alpha1.Feature
-	tags      map[string]string
-	managedBy v1alpha1.CNINodeManager
-	createdAt time.Time
+// cniNodeHandoff carries the spec of a finalized CNINode over to the one recreated for the same Node, because older
+// agents publish their features only once.
+type cniNodeHandoff struct {
+	nodeUID types.UID
+	spec    v1alpha1.CNINodeSpec
 }
 
 func NewCNINodeReconciler(
@@ -128,23 +115,7 @@ func NewCNINodeReconciler(
 		vpcId:              vpcId,
 		finalizerManager:   finalizerManager,
 		newResourceCleaner: newResourceCleaner,
-		cleanupWorker:      worker.NewDefaultWorkerPool("cninode cleanup", 3, 1, logger, ctx),
-		pendingFeatures:    make(map[string]cachedCNINodeState),
 	}
-}
-
-// cleanupNodeResources deletes EC2 resources leaked by a terminated node. Errors are logged and counted, not
-// retried here: the cluster-wide ENI cleaner deletes anything left behind on its 30-minute schedule.
-func (r *CNINodeReconciler) cleanupNodeResources(job interface{}) (ctrl.Result, error) {
-	nodeID, ok := job.(string)
-	if !ok {
-		return ctrl.Result{}, nil
-	}
-	if err := r.newResourceCleaner(nodeID, r.eC2Wrapper, r.vpcId).DeleteLeakedResources(); err != nil {
-		r.log.Error(err, "failed to cleanup resources during node termination", "nodeID", nodeID)
-		ec2API.NodeTerminationENICleanupFailure.Inc()
-	}
-	return ctrl.Result{}, nil
 }
 
 //+kubebuilder:rbac:groups=vpcresources.k8s.aws,resources=cninodes,verbs=get;list;watch;create;update;patch;
@@ -186,15 +157,13 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if missing {
 		if !nodeFound || !node.DeletionTimestamp.IsZero() {
+			r.handoffs.Delete(req.Name)
 			return ctrl.Result{}, nil
 		}
-		err := r.createCNINodeForNode(ctx, node, r.pendingFeaturesFor(req.Name))
-		if err == errNodeInstanceIDMissing {
-			return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
-		}
+		err := r.createCNINodeForNode(ctx, node)
 		if errors.IsAlreadyExists(err) {
-			// The cache said NotFound but another writer recreated the object in the gap. Keep the pending
-			// features and re-evaluate against the object that won.
+			// The cache said NotFound but another writer recreated the object in the gap. Keep the handoff
+			// and re-evaluate against the object that won.
 			return ctrl.Result{Requeue: true}, nil
 		}
 		if err != nil {
@@ -205,7 +174,7 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			return ctrl.Result{}, err
 		}
-		r.clearPendingFeatures(req.Name)
+		r.handoffs.Delete(req.Name)
 		return ctrl.Result{}, nil
 	}
 
@@ -218,15 +187,8 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					takenOver.OwnerReferences[i].UID = node.UID
 				}
 			}
-			if _, ok := takenOver.Spec.Tags[config.NetworkInterfaceNodeIDKey]; ok {
-				instanceID := utils.GetNodeInstanceID(node)
-				if instanceID == "" {
-					r.log.V(1).Info("waiting for the Node's instance ID before taking over its CNINode",
-						"node", node.Name, "retryAfter", nodeInstanceIDWaitPeriod)
-					return ctrl.Result{RequeueAfter: nodeInstanceIDWaitPeriod}, nil
-				}
-				takenOver.Spec.Tags[config.NetworkInterfaceNodeIDKey] = instanceID
-			}
+			// It names the replaced instance. Only v1.7.4 to v1.7.7 wrote it.
+			delete(takenOver.Spec.Tags, config.NetworkInterfaceNodeIDKey)
 			r.log.Info("taking over CNINode of a replaced Node", "cniNode", cniNode.Name,
 				"nodeUID", node.UID)
 			return ctrl.Result{}, r.Client.Patch(ctx, takenOver,
@@ -277,14 +239,21 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if !nodeFound && cniNode.Labels[config.NodeLabelOS] == config.OSLinux {
 		if nodeID := cniNode.Spec.Tags[config.NetworkInterfaceNodeIDKey]; nodeID != "" {
-			r.cleanupWorker.SubmitJob(nodeID)
+			if err := r.newResourceCleaner(nodeID, r.eC2Wrapper, r.vpcId).DeleteLeakedResources(); err != nil {
+				r.log.Error(err, "failed to cleanup resources during node termination")
+				ec2API.NodeTerminationENICleanupFailure.Inc()
+			}
 		}
 	}
 	hadFinalizer := slices.Contains(cniNode.Finalizers, config.NodeTerminationFinalizer)
 	if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
 		return ctrl.Result{}, err
 	}
-	r.rememberPendingFeatures(cniNode)
+	if nodeFound && node.DeletionTimestamp.IsZero() {
+		r.handoffs.Store(req.Name, cniNodeHandoff{nodeUID: node.UID, spec: cniNode.Spec})
+	} else {
+		r.handoffs.Delete(req.Name)
+	}
 	if nodeFound && hadFinalizer {
 		recreateCNINodeCallCount.Inc()
 	}
@@ -292,55 +261,10 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	return ctrl.Result{}, nil
 }
 
-func (r *CNINodeReconciler) rememberPendingFeatures(cniNode *v1alpha1.CNINode) {
-	r.pendingFeaturesMu.Lock()
-	defer r.pendingFeaturesMu.Unlock()
-	if r.pendingFeatures == nil {
-		r.pendingFeatures = make(map[string]cachedCNINodeState)
-	}
-	now := time.Now()
-	for name, cached := range r.pendingFeatures {
-		if now.Sub(cached.createdAt) > pendingFeaturesTTL {
-			delete(r.pendingFeatures, name)
-		}
-	}
-	r.pendingFeatures[cniNode.Name] = cachedCNINodeState{
-		features:  append([]v1alpha1.Feature(nil), cniNode.Spec.Features...),
-		tags:      maps.Clone(cniNode.Spec.Tags),
-		managedBy: cniNode.Spec.ManagedBy,
-		createdAt: now,
-	}
-}
-
-func (r *CNINodeReconciler) pendingFeaturesFor(name string) cachedCNINodeState {
-	r.pendingFeaturesMu.Lock()
-	defer r.pendingFeaturesMu.Unlock()
-	cached, ok := r.pendingFeatures[name]
-	if !ok {
-		return cachedCNINodeState{}
-	}
-	if time.Since(cached.createdAt) > pendingFeaturesTTL {
-		delete(r.pendingFeatures, name)
-		return cachedCNINodeState{}
-	}
-	cached.features = append([]v1alpha1.Feature(nil), cached.features...)
-	cached.tags = maps.Clone(cached.tags)
-	return cached
-}
-
-func (r *CNINodeReconciler) clearPendingFeatures(name string) {
-	r.pendingFeaturesMu.Lock()
-	defer r.pendingFeaturesMu.Unlock()
-	delete(r.pendingFeatures, name)
-}
-
 // SetupWithManager sets up the controller with the Manager.
 func (r *CNINodeReconciler) SetupWithManager(mgr ctrl.Manager, maxNodeConcurrentReconciles int) error {
 	if !prometheusRegistered {
 		prometheusRegister()
-	}
-	if err := r.cleanupWorker.StartWorkerPool(r.cleanupNodeResources); err != nil {
-		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.CNINode{}).
@@ -359,19 +283,16 @@ func (r *CNINodeReconciler) SetupWithManager(mgr ctrl.Manager, maxNodeConcurrent
 		Complete(r)
 }
 
-func (r *CNINodeReconciler) createCNINodeForNode(ctx context.Context, node *v1.Node, state cachedCNINodeState) error {
-	tags := maps.Clone(state.tags)
-	if tags == nil {
-		tags = make(map[string]string)
+func (r *CNINodeReconciler) createCNINodeForNode(ctx context.Context, node *v1.Node) error {
+	var spec v1alpha1.CNINodeSpec
+	if saved, ok := r.handoffs.Load(node.Name); ok && saved.(cniNodeHandoff).nodeUID == node.UID {
+		spec = saved.(cniNodeHandoff).spec
 	}
+	tags := map[string]string{}
+	maps.Copy(tags, spec.Tags)
 	tags[config.VPCCNIClusterNameKey] = r.clusterName
-	if _, ok := tags[config.NetworkInterfaceNodeIDKey]; ok {
-		instanceID := utils.GetNodeInstanceID(node)
-		if instanceID == "" {
-			return errNodeInstanceIDMissing
-		}
-		tags[config.NetworkInterfaceNodeIDKey] = instanceID
-	}
+	delete(tags, config.NetworkInterfaceNodeIDKey)
+	spec.Tags = tags
 	owner := metav1.NewControllerRef(node, v1.SchemeGroupVersion.WithKind("Node"))
 	owner.BlockOwnerDeletion = nil // setting it can require permission on nodes/finalizers, which this role lacks
 	cniNode := &v1alpha1.CNINode{
@@ -384,11 +305,7 @@ func (r *CNINodeReconciler) createCNINodeForNode(ctx context.Context, node *v1.N
 			},
 			Finalizers: []string{config.NodeTerminationFinalizer},
 		},
-		Spec: v1alpha1.CNINodeSpec{
-			Tags:      tags,
-			Features:  state.features,
-			ManagedBy: state.managedBy,
-		},
+		Spec: spec,
 	}
 	return r.Client.Create(ctx, cniNode)
 }
