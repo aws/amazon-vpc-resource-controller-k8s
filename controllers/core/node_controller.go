@@ -94,6 +94,10 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return ctrl.Result{}, client.IgnoreNotFound(nodeErr)
 	}
 	if utils.IsAutoModeNode(node) {
+		if _, found := r.Manager.GetNode(req.Name); found {
+			// The Auto Mode node reuses the name of a node this controller still manages.
+			return ctrl.Result{}, r.Manager.DeleteNode(req.Name)
+		}
 		logger.Info("node is auto compute type, skipping")
 		return ctrl.Result{}, nil
 	}

@@ -206,10 +206,18 @@ func TestNodeReconciler_Reconcile_SkipAutoComputeType(t *testing.T) {
 	mock.Conditions.EXPECT().GetPodDataStoreSyncStatus().Return(true)
 	mock.Manager.EXPECT().AddNode(gomock.Any()).Times(0)
 	mock.Manager.EXPECT().UpdateNode(gomock.Any()).Times(0)
-	mock.Manager.EXPECT().GetNode(gomock.Any()).Times(0)
 	mock.Manager.EXPECT().CheckNodeForLeakedENIs(gomock.Any()).Times(0)
+	mock.Manager.EXPECT().GetNode(mockNodeName).Return(nil, false)
 
 	res, err := mock.Reconciler.Reconcile(context.TODO(), reconcileRequest)
+	assert.NoError(t, err)
+	assert.Equal(t, res, reconcile.Result{})
+
+	// The cached node of that name is an earlier, standard one.
+	mock.Conditions.EXPECT().GetPodDataStoreSyncStatus().Return(true)
+	mock.Manager.EXPECT().GetNode(mockNodeName).Return(nil, true)
+	mock.Manager.EXPECT().DeleteNode(mockNodeName).Return(nil)
+	res, err = mock.Reconciler.Reconcile(context.TODO(), reconcileRequest)
 	assert.NoError(t, err)
 	assert.Equal(t, res, reconcile.Result{})
 }

@@ -34,7 +34,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -177,7 +176,12 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	nodeFound := err == nil
 	if nodeFound && utils.IsAutoModeNode(node) {
-		return ctrl.Result{}, nil
+		if cniNode.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, nil
+		}
+		// The CNINode belongs to a standard node that had the name. Release it as if no Node existed, because our
+		// finalizer keeps Auto Mode from creating its own.
+		nodeFound = false
 	}
 
 	if missing {
@@ -276,30 +280,16 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			r.cleanupWorker.SubmitJob(nodeID)
 		}
 	}
-	if nodeFound && hasFinalizerOtherThan(cniNode.Finalizers, config.NodeTerminationFinalizer) {
-		return ctrl.Result{}, nil
-	}
 	hadFinalizer := slices.Contains(cniNode.Finalizers, config.NodeTerminationFinalizer)
 	if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.rememberPendingFeatures(cniNode)
-	if !nodeFound {
-		return ctrl.Result{}, nil
-	}
-	if hadFinalizer {
+	if nodeFound && hadFinalizer {
 		recreateCNINodeCallCount.Inc()
 	}
-	return ctrl.Result{RequeueAfter: time.Second}, nil
-}
-
-func hasFinalizerOtherThan(finalizers []string, expected string) bool {
-	for _, finalizer := range finalizers {
-		if finalizer != expected {
-			return true
-		}
-	}
-	return false
+	// The CNINode watch reports when the object is gone, and it is recreated then.
+	return ctrl.Result{}, nil
 }
 
 func (r *CNINodeReconciler) rememberPendingFeatures(cniNode *v1alpha1.CNINode) {
@@ -382,14 +372,13 @@ func (r *CNINodeReconciler) createCNINodeForNode(ctx context.Context, node *v1.N
 		}
 		tags[config.NetworkInterfaceNodeIDKey] = instanceID
 	}
+	owner := metav1.NewControllerRef(node, v1.SchemeGroupVersion.WithKind("Node"))
+	owner.BlockOwnerDeletion = nil // setting it can require permission on nodes/finalizers, which this role lacks
 	cniNode := &v1alpha1.CNINode{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      node.Name,
-			Namespace: "",
-			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(node, schema.GroupVersionKind{
-				Version: "v1",
-				Kind:    "Node",
-			})},
+			Name:            node.Name,
+			Namespace:       "",
+			OwnerReferences: []metav1.OwnerReference{*owner},
 			Labels: map[string]string{
 				config.NodeLabelOS: utils.GetNodeOS(node),
 			},

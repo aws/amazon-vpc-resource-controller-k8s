@@ -15,6 +15,7 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"testing/synctest"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appV1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -34,11 +36,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	fakeClientSet "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeClient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
 var (
@@ -419,6 +423,66 @@ func TestClearCheckpointRechecksInstanceOnConflict(t *testing.T) {
 	assert.Equal(t, 1, attempts)
 	assert.NoError(t, base.Get(ctx, key, current))
 	assert.Equal(t, &v1alpha1.NodeNetworkState{InstanceID: "i-new"}, current.Status.NodeNetworkState)
+}
+
+// The Node informer can lag behind the API server for the whole retry budget: status updates of kubelet must not keep
+// the capacity unset, and a Node that took the name since must not get it.
+func TestAdvertiseCapacityWithLaggingNodeCache(t *testing.T) {
+	cached := mockNode.DeepCopy()
+	cached.UID, cached.ResourceVersion = "uid-old", "1"
+	for name, liveUID := range map[string]types.UID{"same Node": "uid-old", "replaced Node": "uid-new"} {
+		t.Run(name, func(t *testing.T) {
+			live := mockNode.DeepCopy()
+			live.UID = liveUID
+			base := fakeClient.NewClientBuilder().WithObjects(live).WithStatusSubresource(live).Build()
+			patches := 0
+			lagging := interceptor.NewClient(base, interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					cached.DeepCopyInto(obj.(*v1.Node))
+					return nil
+				},
+				SubResourcePatch: func(ctx context.Context, c client.Client, _ string, obj client.Object, patch client.Patch, _ ...client.SubResourcePatchOption) error {
+					patches++
+					data, err := patch.Data(obj)
+					require.NoError(t, err)
+					sent := metav1.PartialObjectMetadata{}
+					require.NoError(t, json.Unmarshal(data, &sent))
+					if sent.UID != "" && sent.UID != liveUID { // as the API server answers, which the fake client does not
+						return errors.NewInvalid(schema.GroupKind{Kind: "Node"}, nodeName, field.ErrorList{
+							field.Invalid(field.NewPath("metadata", "uid"), sent.UID, "field is immutable")})
+					}
+					return c.Status().Patch(ctx, obj, patch)
+				},
+			})
+			wrapper := &k8sWrapper{cacheClient: lagging, apiReader: base, context: t.Context()}
+			require.NoError(t, wrapper.AdvertiseCapacityIfNotSet(nodeName, "i-00000000000000000", mockResourceName, 9))
+			require.Equal(t, 1, patches)
+
+			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(live), live))
+			capacity := live.Status.Capacity[v1.ResourceName(mockResourceName)]
+			if liveUID == cached.UID {
+				require.EqualValues(t, 9, capacity.Value())
+			} else {
+				require.True(t, capacity.IsZero(), "the capacity went to the Node that reused the name")
+			}
+		})
+	}
+}
+
+// The CNINode can be replaced by another controller's between the caller's check and the read in AddFinalizers.
+func TestAddFinalizersSkipsAReplacement(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	examined := &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName, UID: "standard"}}
+	replacement := &v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName, UID: "auto"},
+		Spec:       v1alpha1.CNINodeSpec{ManagedBy: v1alpha1.ManagedByEKSAutoMode},
+	}
+	base := fakeClient.NewClientBuilder().WithScheme(scheme).WithObjects(replacement).Build()
+	require.Error(t, NewDefaultFinalizerManager(base, zap.New()).
+		AddFinalizers(t.Context(), examined, config.NodeTerminationFinalizer))
+	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(replacement), replacement))
+	require.Empty(t, replacement.Finalizers)
 }
 
 func TestLateInitializationSkipsReplacement(t *testing.T) {

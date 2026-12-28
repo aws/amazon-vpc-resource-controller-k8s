@@ -40,8 +40,12 @@ type defaultFinalizerManager struct {
 }
 
 func (m *defaultFinalizerManager) AddFinalizers(ctx context.Context, obj client.Object, finalizers ...string) error {
+	uid := obj.GetUID()
 	if err := m.k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
 		return err
+	}
+	if obj.GetUID() != uid {
+		return fmt.Errorf("object %s was replaced before its finalizers were added", obj.GetName())
 	}
 
 	oldObj := obj.DeepCopyObject().(client.Object)

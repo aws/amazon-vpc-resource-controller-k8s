@@ -268,7 +268,7 @@ func TestCNINodeReconcile(t *testing.T) {
 			},
 		},
 		{
-			name: "keep the controller finalizer while another finalizer holds a replaced CNINode",
+			name: "release the controller finalizer while another finalizer holds a replaced CNINode",
 			args: args{
 				mockNode: &corev1.Node{
 					ObjectMeta: metav1.ObjectMeta{
@@ -291,10 +291,14 @@ func TestCNINodeReconcile(t *testing.T) {
 					},
 				},
 			},
+			prepare: func(f *fields) {
+				r := &f.mockCNINode.Reconciler
+				r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
+			},
 			asserts: func(res reconcile.Result, err error, cniNode *v1alpha1.CNINode) {
 				assert.NoError(t, err)
-				assert.Equal(t, reconcile.Result{}, res)
-				assert.Equal(t, []string{config.NodeTerminationFinalizer, "test.example/hold"}, cniNode.Finalizers)
+				assert.Equal(t, reconcile.Result{}, res, "the CNINode watch reports the deletion")
+				assert.Equal(t, []string{"test.example/hold"}, cniNode.Finalizers)
 				assert.Equal(t, []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}, cniNode.Spec.Features)
 			},
 		},
@@ -332,9 +336,8 @@ func TestCNINodeReconcile(t *testing.T) {
 			prepare: func(f *fields) {
 				r := &f.mockCNINode.Reconciler
 				r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
-				res, err := r.Reconcile(context.Background(), reconcileRequest)
+				_, err := r.Reconcile(context.Background(), reconcileRequest)
 				assert.NoError(t, err)
-				assert.Positive(t, res.RequeueAfter)
 			},
 			asserts: func(res reconcile.Result, err error, cniNode *v1alpha1.CNINode) {
 				assert.NoError(t, err)
@@ -408,6 +411,7 @@ func TestCNINodeReconcile_CreatesCNINodeForNode(t *testing.T) {
 	assert.NoError(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, cniNode))
 	assert.Len(t, cniNode.OwnerReferences, 1)
 	assert.Equal(t, node.UID, cniNode.OwnerReferences[0].UID)
+	assert.Nil(t, cniNode.OwnerReferences[0].BlockOwnerDeletion, "setting it needs the nodes/finalizers permission")
 	assert.Equal(t, []string{config.NodeTerminationFinalizer}, cniNode.Finalizers)
 	assert.Equal(t, mockClusterName, cniNode.Spec.Tags[config.VPCCNIClusterNameKey])
 	assert.Equal(t, "i-0bbb", cniNode.Spec.Tags[config.NetworkInterfaceNodeIDKey])
@@ -472,9 +476,8 @@ func TestCNINodeReconcile_RefreshesFeaturesBeforeReplacement(t *testing.T) {
 			return nil
 		})
 	ctx := context.Background()
-	result, err := mock.Reconciler.Reconcile(ctx, reconcileRequest)
+	_, err := mock.Reconciler.Reconcile(ctx, reconcileRequest)
 	assert.NoError(t, err)
-	assert.Positive(t, result.RequeueAfter)
 	cniNode.Finalizers = nil
 	assert.NoError(t, mock.Reconciler.Client.Update(ctx, cniNode))
 	assert.NoError(t, mock.Reconciler.Delete(ctx, node))
@@ -555,6 +558,26 @@ func TestCNINodeReconcile_AutoModeNodeDoesNotCreateCNINode(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, reconcile.Result{}, result)
 	assert.Error(t, mock.Reconciler.Client.Get(context.Background(), reconcileRequest.NamespacedName, &v1alpha1.CNINode{}))
+}
+
+// Auto Mode cannot create its CNINode while our finalizer keeps the one of the standard node that had the name.
+func TestCNINodeReconcile_AutoModeNodeReusesStandardNodeName(t *testing.T) {
+	node := mockNodeWithLabel.DeepCopy()
+	node.UID = "uid-auto"
+	node.Labels[utils.AutoComputeTypeLabelKey] = utils.AutoComputeTypeLabelValue
+	cniNode := &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{
+		Name:            node.Name,
+		OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: node.Name, UID: "uid-standard"}},
+		Finalizers:      []string{config.NodeTerminationFinalizer},
+	}}
+	r := &NewCNINodeMock(gomock.NewController(t), node, cniNode).Reconciler
+	r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
+	require.NoError(t, r.Delete(t.Context(), cniNode))
+	for range 2 {
+		_, err := r.Reconcile(t.Context(), reconcileRequest)
+		require.NoError(t, err)
+		require.True(t, apierrors.IsNotFound(r.Get(t.Context(), reconcileRequest.NamespacedName, &v1alpha1.CNINode{})))
+	}
 }
 
 func TestSkipCNINodeCreationForTerminatingNode(t *testing.T) {
