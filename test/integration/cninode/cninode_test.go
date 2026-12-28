@@ -143,9 +143,12 @@ var _ = Describe("[CANARY]CNINode test", Serial, Ordered, func() {
 	})
 
 	// Ordered before the removal spec, which terminates whichever instance the IP reuse specs left as the suite node.
-	Describe("when a new instance reuses the private IP of the suite node", Ordered, func() {
-		describeNodeNameReuse()
-	})
+	// Without the flag they are not registered, so that focusing on them runs nothing, not even the suite setup.
+	if *allowInstanceReplacement {
+		Describe("when a new instance reuses the private IP of the suite node", Ordered, func() {
+			describeNodeNameReuse()
+		})
+	}
 
 	Describe("CNINode count verification on adding or removing node", func() {
 		Context("when existing node is removed", func() {

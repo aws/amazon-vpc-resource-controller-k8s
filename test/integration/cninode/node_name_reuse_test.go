@@ -56,9 +56,6 @@ func describeNodeNameReuse() {
 	var securityGroups []string
 
 	BeforeAll(func(ctx SpecContext) {
-		if !*allowInstanceReplacement {
-			Skip("these specs replace EC2 instances and run only with -cninode-allow-instance-replacement")
-		}
 		instance, err := frameWork.EC2Manager.GetInstanceDetailsContext(ctx, suiteNodeInstanceID)
 		Expect(err).ToNot(HaveOccurred())
 		if aws.ToString(instance.PrivateDnsName) != suiteNodeName {

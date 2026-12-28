@@ -1,7 +1,7 @@
 # CNINode reuse tests
 
 `run-cninode-reuse.sh` checks on EKS that a node name can be used again, by a new instance or by the same one, without losing Security Groups for Pods.
-It runs the CNINode specs that the regular integration runner skips, because they replace EC2 instances.
+It runs the CNINode specs that the regular integration runner leaves out, because they replace EC2 instances.
 
 Use a disposable cluster with no workloads and no concurrent scaling.
 The run adds one instance to the Auto Scaling group, terminates it, and launches two standalone replacements with the same private IPv4 address.
