@@ -61,7 +61,9 @@ type ResourceProviderAndPool struct {
 	// lock guards the struct
 	lock sync.RWMutex
 	// instance identifies the node registration that owns the pool; the same EC2 instance can register again
-	instance     ec2.EC2Instance
+	instance ec2.EC2Instance
+	// jobs is held for reading by running pool jobs, which change the instance's addresses in EC2
+	jobs         sync.RWMutex
 	eniManager   eni.ENIManager
 	resourcePool pool.Pool
 	// capacity is stored so that it can be advertised when node is updated
@@ -86,6 +88,11 @@ func NewIPv4Provider(log logr.Logger, apiWrapper api.Wrapper,
 
 func (p *ipv4Provider) InitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
+
+	// An earlier registration of the same instance can still change the addresses read below.
+	if earlier, found := p.getInstanceProviderAndPool(nodeName); found {
+		p.retire(nodeName, earlier)
+	}
 
 	eniManager := eni.NewENIManager(instance)
 	ipV4Resources, err := eniManager.InitResources(p.apiWrapper.EC2API)
@@ -195,13 +202,23 @@ func (p *ipv4Provider) InitResource(instance ec2.EC2Instance) error {
 
 func (p *ipv4Provider) DeInitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
-	p.lock.Lock()
-	defer p.lock.Unlock()
-
-	if entry := p.instanceProviderAndPool[nodeName]; entry != nil && entry.instance == instance {
-		delete(p.instanceProviderAndPool, nodeName)
+	if entry, found := p.getInstanceProviderAndPool(nodeName); found && entry.instance == instance {
+		p.retire(nodeName, entry)
 	}
 	return nil
+}
+
+// retire removes the entry from the cache and waits for its running jobs. The jobs take the provider lock, so it is
+// released before the wait.
+func (p *ipv4Provider) retire(nodeName string, entry *ResourceProviderAndPool) {
+	p.lock.Lock()
+	if p.instanceProviderAndPool[nodeName] == entry {
+		delete(p.instanceProviderAndPool, nodeName)
+	}
+	p.lock.Unlock()
+
+	entry.jobs.Lock()
+	defer entry.jobs.Unlock()
 }
 
 // UpdateResourceCapacity updates the resource capacity based on the type of instance
@@ -304,6 +321,11 @@ func (p *ipv4Provider) ProcessAsyncJob(job interface{}) (ctrl.Result, error) {
 	entry, found := p.getInstanceProviderAndPool(warmPoolJob.NodeName)
 	if !found || entry.resourcePool != warmPoolJob.Pool {
 		return ctrl.Result{}, nil
+	}
+	entry.jobs.RLock()
+	defer entry.jobs.RUnlock()
+	if current, _ := p.getInstanceProviderAndPool(warmPoolJob.NodeName); current != entry {
+		return ctrl.Result{}, nil // retired while the job waited for the lock
 	}
 
 	switch warmPoolJob.Operations {
