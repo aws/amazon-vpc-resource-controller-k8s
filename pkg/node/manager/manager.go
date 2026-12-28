@@ -40,9 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 
 	"github.com/go-logr/logr"
-	"github.com/prometheus/client_golang/prometheus"
 	v1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 type manager struct {
@@ -65,17 +63,6 @@ type manager struct {
 	controllerVersion string
 	stopHealthCheckAt time.Time
 	clusterName       string
-	// removedNodes holds, per node name, a managed node removed from the data store, so a new instance that registers
-	// under the name while the removed node's state may remain is counted as a node name reuse.
-	removedNodes map[string]removedNode
-	// reusedNodes holds, per node name, the new instance of a counted node name reuse that has not initialized yet.
-	reusedNodes map[string]string
-}
-
-// removedNode is the instance ID of a managed node removed from the data store, and when it was removed.
-type removedNode struct {
-	instanceID string
-	removedAt  time.Time
 }
 
 // Manager to perform operation on list of managed/un-managed node
@@ -121,24 +108,6 @@ const pausingHealthCheckDuration = 10 * time.Minute
 // lifecycleLockCount keeps unrelated node names from sharing a lock; the keymutex default is the CPU count.
 const lifecycleLockCount = 1024
 
-// removedNodeRetention is how long a removed node's state, such as its cached trunk, may outlive the node.
-const removedNodeRetention = 10 * time.Minute
-
-var (
-	// nodeNameReuseDetected and nodeNameReuseInitialized compare node name reuse with its outcome. They should move
-	// together; a gap is a new instance that reused the node name of an earlier one and never got its resources.
-	nodeNameReuseDetected = prometheus.NewCounter(prometheus.CounterOpts{
-		Name: "node_name_reuse_detected_total",
-		Help: "Number of new instances found registered under the node name of an earlier instance that used " +
-			"security groups for pods, while state of the earlier instance remained",
-	})
-	nodeNameReuseInitialized = prometheus.NewCounter(prometheus.CounterOpts{
-		Name: "node_name_reuse_initialized_total",
-		Help: "Number of the instances counted by node_name_reuse_detected_total that initialized their resources",
-	})
-	registerMetricsOnce sync.Once
-)
-
 var (
 	// ErrCNINodeNotReady is returned while CNINodeReconciler creates or
 	// replaces the CNINode for a current Node.
@@ -150,9 +119,6 @@ func NewNodeManager(logger logr.Logger, resourceManager resource.ResourceManager
 	wrapper api.Wrapper, worker asyncWorker.Worker, conditions condition.Conditions, clusterName string, controllerVersion string, healthzHandler *rcHealthz.HealthzHandler) (Manager, error) {
 	// Before leader election, so a standby that takes over has already exposed the restore series.
 	node.RegisterMetrics()
-	registerMetricsOnce.Do(func() {
-		metrics.Registry.MustRegister(nodeNameReuseDetected, nodeNameReuseInitialized)
-	})
 
 	manager := &manager{
 		resourceManager:   resourceManager,
@@ -242,19 +208,9 @@ func (m *manager) addNode(k8sNode *v1.Node, replaced node.Node) error {
 	log := m.Log.WithValues("node name", nodeName, "request", "add")
 	replacedManaged := replaced != nil && replaced.IsManaged()
 	instanceID := utils.GetNodeInstanceID(k8sNode)
-	reused := replaced != nil && replaced.GetNodeInstanceID() != "" && instanceID != "" &&
-		replaced.GetNodeInstanceID() != instanceID
-	if reused {
+	if replaced != nil && replaced.GetNodeInstanceID() != "" && instanceID != "" {
 		log.Info("node name was reused by a new instance, replacing the cached node",
 			"replaced instance", replaced.GetNodeInstanceID(), "instance", instanceID)
-	}
-	if reused && replacedManaged {
-		m.countNodeNameReuse(nodeName, instanceID, "cached node")
-	} else if removed, ok := m.removedNodes[nodeName]; ok {
-		if removed.instanceID != instanceID && time.Since(removed.removedAt) < removedNodeRetention {
-			m.countNodeNameReuse(nodeName, instanceID, "removed node")
-		}
-		delete(m.removedNodes, nodeName)
 	}
 
 	var newNode node.Node
@@ -314,10 +270,6 @@ func (m *manager) CreateCNINodeIfNotExisting(node *v1.Node) error {
 		return nil
 	}
 	// The CNINode belongs to an earlier instance with the same node name, see EC2 private-IP reuse.
-	if state := cniNode.Status.NodeNetworkState; state != nil && state.InstanceID != utils.GetNodeInstanceID(node) &&
-		lo.ContainsBy(cniNode.Spec.Features, func(f v1alpha1.Feature) bool { return f.Name == v1alpha1.SecurityGroupsForPods }) {
-		m.countNodeNameReuse(node.Name, utils.GetNodeInstanceID(node), "CNINode")
-	}
 	// CNINodeReconciler owns replacement. It either transfers ownership or
 	// recreates a deleting object with its features; the node manager waits
 	// for that stable result.
@@ -421,7 +373,6 @@ func (m *manager) DeleteNode(nodeName string) error {
 
 	log := m.Log.WithValues("node name", nodeName, "request", "delete")
 
-	delete(m.reusedNodes, nodeName)
 	cachedNode, found := m.dataStore[nodeName]
 	if !found {
 		log.Info("node not found in the data store, ignoring the event")
@@ -430,7 +381,6 @@ func (m *manager) DeleteNode(nodeName string) error {
 	delete(m.dataStore, nodeName)
 
 	if cachedNode.IsManaged() {
-		m.recordRemovedNode(nodeName, cachedNode.GetNodeInstanceID())
 		m.worker.SubmitJob(AsyncOperationJob{
 			op:       Delete,
 			node:     cachedNode,
@@ -536,7 +486,6 @@ func (m *manager) performAsyncOperation(job interface{}) (ctrl.Result, error) {
 			return ctrl.Result{}, nil
 		}
 
-		m.countNodeNameReuseInitialized(asyncJob.nodeName, asyncJob.node)
 		// If there's no error, we need to update the node so the capacity is advertised
 		if m.isCurrent(asyncJob) {
 			err = asyncJob.node.UpdateResources(m.resourceManager)
@@ -628,47 +577,6 @@ func (m *manager) customNetworkEnabledInCNINode(node *v1.Node) (bool, error) {
 		}
 	}
 	return false, err
-}
-
-// countNodeNameReuse counts, once per new instance, a node name reuse found from state an earlier instance left. It
-// is called with the manager lock held.
-func (m *manager) countNodeNameReuse(nodeName, instanceID, foundIn string) {
-	if instanceID == "" || m.reusedNodes[nodeName] == instanceID {
-		return
-	}
-	if m.reusedNodes == nil {
-		m.reusedNodes = make(map[string]string)
-	}
-	m.reusedNodes[nodeName] = instanceID
-	nodeNameReuseDetected.Inc()
-	m.Log.Info("detected node name reuse by a new instance", "node name", nodeName, "instance", instanceID,
-		"found in", foundIn)
-}
-
-// countNodeNameReuseInitialized counts the initialization of a new instance whose node name reuse was counted.
-func (m *manager) countNodeNameReuseInitialized(nodeName string, initialized node.Node) {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-
-	reusedBy, found := m.reusedNodes[nodeName]
-	if !found || initialized.GetNodeInstanceID() != reusedBy {
-		return
-	}
-	delete(m.reusedNodes, nodeName)
-	nodeNameReuseInitialized.Inc()
-}
-
-// recordRemovedNode records a managed node removed from the data store, and drops records older than the retention.
-func (m *manager) recordRemovedNode(nodeName, instanceID string) {
-	if m.removedNodes == nil {
-		m.removedNodes = make(map[string]removedNode)
-	}
-	for name, removed := range m.removedNodes {
-		if time.Since(removed.removedAt) >= removedNodeRetention {
-			delete(m.removedNodes, name)
-		}
-	}
-	m.removedNodes[nodeName] = removedNode{instanceID: instanceID, removedAt: time.Now()}
 }
 
 // isCurrent returns true if the job's node is still the registration cached for its name
