@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# See TEST_GUIDE.md in the repository root. This test launches and terminates real EC2 instances.
+# See cninode-reuse.md in this directory. This test launches and terminates real EC2 instances.
 set -euo pipefail
 
 die() { echo "$*" >&2; exit 1; }
@@ -62,16 +62,17 @@ fi
 echo "Account $account, region $REGION, cluster $CLUSTER_NAME, VPC $vpc, ASG $CNINODE_ASG_NAME"
 jq '{DesiredCapacity,originalInstances:[.Instances[].InstanceId]}' <<<"$group"
 cd "$(dirname "$0")/../.."
-CGO_ENABLED=0 go test -p 2 -count=1 -timeout=150m -v -run '^TestCNINode$' ./test/integration/cninode -args \
-  -ginkgo.v -ginkgo.timeout=140m -ginkgo.json-report="$tmp/report.json" \
+CGO_ENABLED=0 go test -p 2 -count=1 -timeout=50m -v -run '^TestCNINode$' ./test/integration/cninode -args \
+  -ginkgo.v -ginkgo.timeout=45m -ginkgo.json-report="$tmp/report.json" \
   -ginkgo.focus='when a new instance reuses the private IP of the suite node' \
   -cluster-kubeconfig="$KUBECONFIG" -cluster-name="$CLUSTER_NAME" -aws-region="$REGION" -aws-vpc-id="$vpc" \
   -cninode-asg-name="$CNINODE_ASG_NAME" -cninode-expected-asg-arn="$arn" \
-  -cninode-ipv6-leader-gap="$gap"
+  -cninode-allow-instance-replacement -cninode-ipv6-leader-gap="$gap"
 
 jq -e 'length == 1 and .[0].SuiteSucceeded and (.[0].SuiteConfig.DryRun != true) and
   ([.[0].SpecReports[] | select(.LeafNodeType == "It" and .State == "passed" and .RunTime > 0) | .LeafNodeText] |
     sort == ["keeps the trunk of the new instance inside the old instance\u0027s delete window",
+             "keeps the trunk when the same instance registers again inside the delete window",
              "moves to the new node a CNINode that is still being deleted",
              "preserves features when only the replacement CNINode is deleted"])' "$tmp/report.json" >/dev/null ||
-  die "All three CNINode specs must run and pass"
+  die "All four CNINode specs must run and pass"

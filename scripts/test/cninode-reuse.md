@@ -1,4 +1,80 @@
 # CNINode reuse tests
 
-See the [PR #722 test guide](../../TEST_GUIDE.md) for local checks, EKS
-prerequisites, the IPv6 leader change and cleanup.
+`run-cninode-reuse.sh` checks on EKS that a node name can be used again, by a new instance or by the same one, without losing Security Groups for Pods.
+It runs the CNINode specs that the regular integration runner skips, because they replace EC2 instances.
+
+Use a disposable cluster with no workloads and no concurrent scaling.
+The run adds one instance to the Auto Scaling group, terminates it, and launches two standalone replacements with the same private IPv4 address.
+AWS charges apply.
+Keep the terminal output, because it lists what to clean up after an interrupted run.
+
+## Prepare
+
+1. Deploy the controller and `aws-node` versions under test and record both.
+   The runner does not install images or change the active controller.
+2. Set `ENABLE_POD_ENI=true` on `aws-node` and wait for the rollout.
+3. Choose an Auto Scaling group with Ready Linux nodes, room for one more instance, trunk-capable instance types and private DNS names based on the IP address.
+   Its launch template must also work outside the group, with a subnet and private IP override.
+4. Use Bash, Go, AWS CLI v2, `kubectl`, `jq`, and credentials that last at least 50 minutes.
+   They must allow reading STS, EKS and EC2, updating the group, and launching, tagging and terminating instances, including passing the instance role.
+   In Kubernetes they must allow privileged pods in the test namespace and changes to Nodes, CNINodes, SecurityGroupPolicies, pods and namespaces.
+
+## Run
+
+```bash
+export AWS_PROFILE=disposable ACCOUNT_ID=123456789012 REGION=us-west-2
+export CLUSTER_NAME=rc-test KUBE_CONTEXT=rc-test CNINODE_ASG_NAME=rc-test-linux
+scripts/test/run-cninode-reuse.sh --allow-instance-replacement
+```
+
+The runner checks the account, the cluster endpoint and CA, the current context, the group and the Security Groups for Pods setting before it changes anything.
+Then it passes `-cninode-allow-instance-replacement` and the group's ARN to the suite.
+All four specs must run and pass.
+
+1. **Same instance.**
+   Delete the Node and restart its kubelet, so that it registers again within the 60 second cleanup delay of the old registration.
+   A branch ENI created inside that delay must still work after it.
+   The spec fails if the registrations did not overlap.
+2. **New instance.**
+   After the first IP reuse and the cleanup delay, a pod must get a branch ENI on the new instance's trunk.
+3. **CNINode still being deleted.**
+   The old CNINode is held during the second IP reuse.
+   The new one must belong to the new Node and keep the Security Groups for Pods feature.
+4. **CNINode deleted alone.**
+   The recreated CNINode must keep the features, tags and manager of the same Node.
+
+## IPv6 leader change
+
+This needs an IPv6 cluster, two controller replicas with leader election, a way to switch the leader, an `aws-node` version that publishes its features periodically, and permission to create and delete validating admission policies and bindings.
+
+```bash
+scripts/test/run-cninode-reuse.sh --allow-instance-replacement --ipv6-leader-gap
+```
+
+In the third spec, a temporary admission policy blocks the creation of the new CNINode.
+When the test prints **Switch the VPC RC leader now**, switch the leader within three minutes.
+Do not change the Lease or restart `aws-node`.
+
+Known limit: an IPv6 `aws-node` version that publishes its features only at startup loses Security Groups for Pods if the leader changes between deletion and recreation of the CNINode.
+Upgrading or restarting `aws-node` repairs it.
+
+## Clean up an interrupted run
+
+Check every ID against the terminal output first.
+
+- Delete the printed `cninode-gap-*` binding, then its policy.
+- Remove only the finalizer `vpcresources.k8s.aws/integration-test-hold` from the suite's Node or CNINode.
+- Delete the namespace `vpc-resource-controller-integration-node-name-reuse`.
+- Terminate standalone suite instances, and restore the printed desired capacity of the group.
+- Look for leftover test ENIs.
+  The cluster cleaner deletes an available ENI after it has seen it in two sweeps, 30 minutes apart.
+
+## Not covered by the runner
+
+- **Windows.**
+  Repeat both kinds of registration on a separate IPv4 cluster with Windows IPAM, in address mode and in prefix delegation mode.
+  The pool of the new registration must keep its warm target, and a new pod must start.
+- **Different ENIConfigs.**
+  With custom networking, let a node with another ENIConfig reuse the IP, and compare the subnet of each new branch ENI with the expected one.
+- **Security Groups for Pods turned off.**
+  On a new node with `ENABLE_POD_ENI=false`, the agent must leave the CNINode features alone.

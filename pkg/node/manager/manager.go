@@ -215,11 +215,11 @@ func (m *manager) addNode(k8sNode *v1.Node, replaced node.Node) error {
 
 	var newNode node.Node
 
-	if err := m.CreateCNINodeIfNotExisting(k8sNode); err != nil {
+	if err := m.checkCNINodeReady(k8sNode); err != nil {
 		if errors.Is(err, ErrCNINodeNotReady) {
 			log.V(1).Info("waiting for CNINode reconciler")
 		} else {
-			m.Log.Error(err, "Failed to create CNINode for k8sNode", "NodeName", k8sNode.Name)
+			m.Log.Error(err, "Failed to get CNINode for k8sNode", "NodeName", k8sNode.Name)
 		}
 		return err
 	}
@@ -254,7 +254,8 @@ func (m *manager) addNode(k8sNode *v1.Node, replaced node.Node) error {
 	return nil
 }
 
-func (m *manager) CreateCNINodeIfNotExisting(node *v1.Node) error {
+// checkCNINodeReady returns ErrCNINodeNotReady until CNINodeReconciler has a CNINode for the current Node
+func (m *manager) checkCNINodeReady(node *v1.Node) error {
 	cniNode, err := m.wrapper.K8sAPI.GetCNINode(types.NamespacedName{Name: node.Name})
 	if err != nil {
 		if apierrors.IsNotFound(err) {

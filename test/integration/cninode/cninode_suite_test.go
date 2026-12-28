@@ -40,6 +40,8 @@ type suiteNodeDetails struct {
 }
 
 var (
+	allowInstanceReplacement = flag.Bool("cninode-allow-instance-replacement", false,
+		"run the specs that delete the suite Node and replace its EC2 instance; requires -cninode-expected-asg-arn")
 	expectedASGARN      = flag.String("cninode-expected-asg-arn", "", "require this preflighted Auto Scaling group before scaling")
 	frameWork           *framework.Framework
 	suiteASGName        string
@@ -51,9 +53,11 @@ var (
 )
 
 var _ = SynchronizedBeforeSuite(func(ctx SpecContext) []byte {
-	if *leaderGap {
-		Expect(*cniNodeAutoScalingGroupName).NotTo(BeEmpty())
-		Expect(*expectedASGARN).NotTo(BeEmpty(), "use scripts/test/run-cninode-reuse.sh for the IPv6 leader gap")
+	if *allowInstanceReplacement || *leaderGap {
+		const runner = "use scripts/test/run-cninode-reuse.sh, which checks the target first"
+		Expect(*allowInstanceReplacement).To(BeTrue(), runner)
+		Expect(*cniNodeAutoScalingGroupName).NotTo(BeEmpty(), runner)
+		Expect(*expectedASGARN).NotTo(BeEmpty(), runner)
 	}
 	initializeFramework()
 

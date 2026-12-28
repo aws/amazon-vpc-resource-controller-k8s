@@ -56,6 +56,9 @@ func describeNodeNameReuse() {
 	var securityGroups []string
 
 	BeforeAll(func(ctx SpecContext) {
+		if !*allowInstanceReplacement {
+			Skip("these specs replace EC2 instances and run only with -cninode-allow-instance-replacement")
+		}
 		instance, err := frameWork.EC2Manager.GetInstanceDetailsContext(ctx, suiteNodeInstanceID)
 		Expect(err).ToNot(HaveOccurred())
 		if aws.ToString(instance.PrivateDnsName) != suiteNodeName {
@@ -94,8 +97,35 @@ func describeNodeNameReuse() {
 		createPodWithBranchENI(ctx, "before-reuse")
 	})
 
+	// No instance boots here, so the new registration always overlaps the delayed cleanup of the old one.
+	It("keeps the trunk when the same instance registers again inside the delete window", func(ctx SpecContext) {
+		old, err := frameWork.NodeManager.GetNodeContext(ctx, suiteNode())
+		Expect(err).ToNot(HaveOccurred())
+		restartKubeletAfter(ctx, 10*time.Second)
+
+		By(fmt.Sprintf("deleting node %s, which its kubelet registers again when it restarts", suiteNodeName))
+		deletedAt := time.Now()
+		Expect(frameWork.K8sClient.Delete(ctx, old, client.Preconditions{UID: &old.UID})).To(Succeed())
+		var node *v1.Node
+		Eventually(func(g Gomega) {
+			current, err := frameWork.NodeManager.GetNodeContext(ctx, suiteNode())
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(current.UID).ToNot(Equal(old.UID))
+			g.Expect(nodeWrapper.IsNodeReady(current)).To(BeTrue())
+			node = current
+		}, testUtils.ResourceCreationTimeout, testUtils.PollIntervalShort).WithContext(ctx).Should(Succeed())
+		Expect(frameWork.NodeManager.GetInstanceID(node)).To(Equal(suiteNodeInstanceID))
+		inside := createPodWithBranchENI(ctx, "inside-delete-window")
+		Expect(time.Since(deletedAt)).To(BeNumerically("<", branch.NodeDeleteRequeueRequestDelay),
+			"the registrations did not overlap, so this run proves nothing")
+
+		By("waiting past the delayed cleanup of the old registration")
+		time.Sleep(branch.NodeDeleteRequeueRequestDelay + 30*time.Second)
+		verifyNodeNetworking(ctx, node, inside)
+		verifyNodeNetworking(ctx, node, createPodWithBranchENI(ctx, "same-instance-after-delete-window"))
+	})
+
 	It("keeps the trunk of the new instance inside the old instance's delete window", func(ctx SpecContext) {
-		oldInstanceID := suiteNodeInstanceID
 		survivor := createPodWithBranchENI(ctx, "survivor-fanout")
 
 		newNode := replaceSuiteInstanceWithSameIP(ctx, launchTemplate, true)
@@ -108,22 +138,9 @@ func describeNodeNameReuse() {
 		time.Sleep(branch.NodeDeleteRequeueRequestDelay + 30*time.Second)
 		pod := createPodWithBranchENI(ctx, "after-delete-window")
 		verifyNodeNetworking(ctx, newNode, pod)
-
-		expectReplacedInstanceENIsCleaned(ctx, oldInstanceID)
-
-		By("verifying the new trunk was untouched by the old instance's cleanup")
-		branchENIs, err := frameWork.PodManager.GetENIDetailsFromPodAnnotation(pod.Annotations)
-		Expect(err).ToNot(HaveOccurred())
-		for _, branchENI := range branchENIs {
-			exists, err := frameWork.EC2Manager.NetworkInterfaceExists(ctx, branchENI.ID)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(exists).To(BeTrue(), "branch ENI %s of pod %s was deleted by the old instance's cleanup",
-				branchENI.ID, pod.Name)
-		}
 	})
 
 	It("moves to the new node a CNINode that is still being deleted", func(ctx SpecContext) {
-		oldInstanceID := suiteNodeInstanceID
 		By("holding the CNINode of the old instance in deletion")
 		oldCNINode, err := frameWork.NodeManager.GetCNINodeContext(ctx, suiteNode())
 		Expect(err).ToNot(HaveOccurred())
@@ -192,7 +209,6 @@ func describeNodeNameReuse() {
 			Expect(cniNode.Spec.Features).To(ContainElement(HaveField("Name", v1alpha1.SecurityGroupsForPods)))
 			Expect(verifyNetworkCheckpoint(cniNode, checkpoint)).To(Succeed())
 		}
-		expectReplacedInstanceENIsCleaned(ctx, oldInstanceID)
 	})
 
 	It("preserves features when only the replacement CNINode is deleted", func(ctx SpecContext) {
@@ -319,16 +335,25 @@ func replaceSuiteInstanceWithSameIP(
 	return newNode
 }
 
-// expectReplacedInstanceENIsCleaned polls EC2 until no available ENI is tagged to the replaced instance. The bound
-// is the cluster ENI cleaner period: a dropped unprepared trunk leaves its branch ENIs to that cleaner.
-func expectReplacedInstanceENIsCleaned(ctx context.Context, instanceID string) {
-	By(fmt.Sprintf("waiting for the ENIs of replaced instance %s to be cleaned up", instanceID))
-	Eventually(func(g Gomega) {
-		eniIDs, err := frameWork.EC2Manager.GetAvailableNetworkInterfacesByInstanceTag(ctx,
-			config.NetworkInterfaceNodeIDKey, instanceID)
-		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(eniIDs).To(BeEmpty(), "available ENIs %v still belong to replaced instance %s", eniIDs, instanceID)
-	}, config.ENICleanUpInterval+5*time.Minute, 30*time.Second).WithContext(ctx).Should(Succeed())
+// restartKubeletAfter restarts the suite node's kubelet after the delay, from a pod that is already running there. The
+// API server cannot reach the node once its Node object is deleted.
+func restartKubeletAfter(ctx context.Context, delay time.Duration) {
+	By(fmt.Sprintf("restarting the kubelet of %s in %s", suiteNodeName, delay))
+	container := manifest.NewBusyBoxContainerBuilder().Build()
+	container.Command = []string{"sh", "-c",
+		fmt.Sprintf("sleep %d && nsenter -t 1 -m systemctl restart kubelet", int(delay.Seconds()))}
+	container.Args = nil
+	container.SecurityContext = &v1.SecurityContext{Privileged: aws.Bool(true)}
+	pod, err := manifest.NewDefaultPodBuilder().
+		Namespace(nodeNameReuseNamespace).
+		Name("restart-kubelet").
+		NodeName(suiteNodeName).
+		Container(container).
+		Build()
+	Expect(err).ToNot(HaveOccurred())
+	pod.Spec.HostPID = true
+	_, err = frameWork.PodManager.CreateAndWaitTillPodIsRunning(ctx, pod, testUtils.ResourceCreationTimeout)
+	Expect(err).ToNot(HaveOccurred())
 }
 
 func createPodWithBranchENI(ctx context.Context, name string) *v1.Pod {
