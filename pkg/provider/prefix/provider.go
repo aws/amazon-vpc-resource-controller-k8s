@@ -61,8 +61,9 @@ type ipv4PrefixProvider struct {
 // ResourceProviderAndPool contains the instance's ENI manager and the resource pool
 type ResourceProviderAndPool struct {
 	// lock guards the struct
-	lock         sync.RWMutex
-	instanceID   string
+	lock sync.RWMutex
+	// instance identifies the node registration that owns the pool; the same EC2 instance can register again
+	instance     ec2.EC2Instance
 	eniManager   eni.ENIManager
 	resourcePool pool.Pool
 	// capacity is stored so that it can be advertised when node is updated
@@ -177,7 +178,7 @@ func (p *ipv4PrefixProvider) InitResource(instance ec2.EC2Instance) error {
 		WithValues("node name", instance.Name()), prefixIPWPConfig, podToResourceMap,
 		warmResources, instance.Name(), nodeCapacity, true)
 
-	p.putInstanceProviderAndPool(nodeName, instance.InstanceID(), resourcePool, eniManager, nodeCapacity, isPDEnabled)
+	p.putInstanceProviderAndPool(nodeName, instance, resourcePool, eniManager, nodeCapacity, isPDEnabled)
 
 	p.log.Info("initialized the resource provider for ipv4 prefix",
 		"capacity", nodeCapacity, "node name", nodeName, "instance type",
@@ -194,11 +195,11 @@ func (p *ipv4PrefixProvider) InitResource(instance ec2.EC2Instance) error {
 }
 
 func (p *ipv4PrefixProvider) DeInitResource(instance ec2.EC2Instance) error {
-	nodeName, instanceID := instance.Name(), instance.InstanceID()
+	nodeName := instance.Name()
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	if entry := p.instanceProviderAndPool[nodeName]; entry != nil && entry.instanceID == instanceID {
+	if entry := p.instanceProviderAndPool[nodeName]; entry != nil && entry.instance == instance {
 		delete(p.instanceProviderAndPool, nodeName)
 	}
 	return nil
@@ -211,7 +212,7 @@ func (p *ipv4PrefixProvider) UpdateResourceCapacity(instance ec2.EC2Instance) er
 		return nil
 	}
 
-	if resourceProviderAndPool.instanceID != instance.InstanceID() {
+	if resourceProviderAndPool.instance != instance {
 		return nil
 	}
 	resourceProviderAndPool.lock.Lock()
@@ -257,7 +258,7 @@ func (p *ipv4PrefixProvider) UpdateResourceCapacity(instance ec2.EC2Instance) er
 	capacity := resourceProviderAndPool.capacity
 
 	// Advertise capacity of private IPv4 addresses deconstructed from prefixes
-	err := p.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instanceName, resourceProviderAndPool.instanceID, config.ResourceNameIPAddress, capacity)
+	err := p.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instanceName, instance.InstanceID(), config.ResourceNameIPAddress, capacity)
 	if err != nil {
 		return err
 	}
@@ -446,13 +447,13 @@ func (p *ipv4PrefixProvider) IntrospectNode(node string) interface{} {
 }
 
 // putInstanceProviderAndPool stores the node's instance provider and pool to the cache
-func (p *ipv4PrefixProvider) putInstanceProviderAndPool(nodeName, instanceID string, resourcePool pool.Pool, manager eni.ENIManager, capacity int,
+func (p *ipv4PrefixProvider) putInstanceProviderAndPool(nodeName string, instance ec2.EC2Instance, resourcePool pool.Pool, manager eni.ENIManager, capacity int,
 	isPrevPDEnabled bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
 	resource := &ResourceProviderAndPool{
-		instanceID:      instanceID,
+		instance:        instance,
 		eniManager:      manager,
 		resourcePool:    resourcePool,
 		capacity:        capacity,

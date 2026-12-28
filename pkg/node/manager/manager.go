@@ -35,6 +35,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/utils/keymutex"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 
@@ -56,6 +57,8 @@ type manager struct {
 	resourceManager resource.ResourceManager
 	// wrapper around the clients for all APIs used by controller
 	wrapper api.Wrapper
+	// lifecycleLocks run the async operations of one node name one at a time
+	lifecycleLocks keymutex.KeyMutex
 	// worker for performing async operation on node APIs
 	worker            asyncWorker.Worker
 	conditions        condition.Conditions
@@ -111,11 +114,12 @@ type AsyncOperationJob struct {
 	op       AsyncOperation
 	node     node.Node
 	nodeName string
-	// replaced is the node of an earlier instance with the same name, de-initialized before node is initialized
-	replaced node.Node
 }
 
 const pausingHealthCheckDuration = 10 * time.Minute
+
+// lifecycleLockCount keeps unrelated node names from sharing a lock; the keymutex default is the CPU count.
+const lifecycleLockCount = 1024
 
 // removedNodeRetention is how long a removed node's state, such as its cached trunk, may outlive the node.
 const removedNodeRetention = 10 * time.Minute
@@ -155,6 +159,7 @@ func NewNodeManager(logger logr.Logger, resourceManager resource.ResourceManager
 		Log:               logger,
 		dataStore:         make(map[string]node.Node),
 		wrapper:           wrapper,
+		lifecycleLocks:    keymutex.NewHashed(lifecycleLockCount),
 		worker:            worker,
 		conditions:        conditions,
 		controllerVersion: controllerVersion,
@@ -231,8 +236,7 @@ func (m *manager) AddNode(nodeName string) error {
 	return m.addNode(k8sNode, nil)
 }
 
-// addNode adds the node with the manager lock held. A previous Node instance with
-// the same name is de-initialized before the new managed Node is initialized.
+// addNode adds the node with the manager lock held, and retires a previous Node instance with the same name.
 func (m *manager) addNode(k8sNode *v1.Node, replaced node.Node) error {
 	nodeName := k8sNode.Name
 	log := m.Log.WithValues("node name", nodeName, "request", "add")
@@ -283,17 +287,14 @@ func (m *manager) addNode(k8sNode *v1.Node, replaced node.Node) error {
 			utils.GetNodeOS(k8sNode))
 		m.dataStore[nodeName] = newNode
 		log.V(1).Info("node added as an un-managed node")
-		if replacedManaged {
-			m.worker.SubmitJob(AsyncOperationJob{op: Delete, node: replaced, nodeName: nodeName})
-		}
-		return nil
 	}
 
-	job := AsyncOperationJob{op: Init, node: newNode, nodeName: nodeName}
 	if replacedManaged {
-		job.replaced = replaced
+		m.worker.SubmitJob(AsyncOperationJob{op: Delete, node: replaced, nodeName: nodeName})
 	}
-	m.worker.SubmitJob(job)
+	if shouldManage {
+		m.worker.SubmitJob(AsyncOperationJob{op: Init, node: newNode, nodeName: nodeName})
+	}
 	return nil
 }
 
@@ -509,14 +510,16 @@ func (m *manager) performAsyncOperation(job interface{}) (ctrl.Result, error) {
 
 	log := m.Log.WithValues("node", asyncJob.nodeName, "operation", asyncJob.op)
 
+	m.lifecycleLocks.LockKey(asyncJob.nodeName)
+	defer m.lifecycleLocks.UnlockKey(asyncJob.nodeName)
+	if asyncJob.op != Delete && !m.isCurrent(asyncJob) {
+		log.V(1).Info("skipping the operation of a superseded node registration")
+		return ctrl.Result{}, nil
+	}
+
 	var err error
 	switch asyncJob.op {
 	case Init:
-		if asyncJob.replaced != nil {
-			if err := asyncJob.replaced.DeleteResources(m.resourceManager); err != nil {
-				log.Error(err, "failed to de-initialize the replaced node", "replaced instance", asyncJob.replaced.GetNodeInstanceID())
-			}
-		}
 		utils.SendNodeEventWithNodeName(m.wrapper.K8sAPI, asyncJob.nodeName, utils.VersionNotice, fmt.Sprintf("The node is managed by VPC resource controller version %s", m.controllerVersion), v1.EventTypeNormal, m.Log)
 		err = asyncJob.node.InitResources(m.resourceManager)
 		if err != nil {
@@ -535,8 +538,9 @@ func (m *manager) performAsyncOperation(job interface{}) (ctrl.Result, error) {
 
 		m.countNodeNameReuseInitialized(asyncJob.nodeName, asyncJob.node)
 		// If there's no error, we need to update the node so the capacity is advertised
-		asyncJob.op = Update
-		return m.performAsyncOperation(asyncJob)
+		if m.isCurrent(asyncJob) {
+			err = asyncJob.node.UpdateResources(m.resourceManager)
+		}
 	case Update:
 		err = asyncJob.node.UpdateResources(m.resourceManager)
 	case Delete:
@@ -665,6 +669,12 @@ func (m *manager) recordRemovedNode(nodeName, instanceID string) {
 		}
 	}
 	m.removedNodes[nodeName] = removedNode{instanceID: instanceID, removedAt: time.Now()}
+}
+
+// isCurrent returns true if the job's node is still the registration cached for its name
+func (m *manager) isCurrent(job AsyncOperationJob) bool {
+	current, _ := m.GetNode(job.nodeName)
+	return current == job.node
 }
 
 // removeNodeSafe removes the given node only if it is still the current Node

@@ -348,6 +348,12 @@ func (n *node) DeleteResources(resourceManager resource.ResourceManager) error {
 	n.lock.Lock()
 	defer n.lock.Unlock()
 
+	// A failed Init releases what it created, so a node that is not ready holds nothing. Its instance type can be
+	// unknown, and the providers would report that as unsupported on the Node that has the name now.
+	if !n.ready {
+		return nil
+	}
+
 	// Mark the node as not ready to prevent processing for any further pod events
 	n.ready = false
 

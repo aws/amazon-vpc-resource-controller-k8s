@@ -118,6 +118,8 @@ var (
 
 type trunkRegistration struct {
 	nodeName string
+	// instance identifies the node registration that initialized the trunk; the same EC2 instance can register again
+	instance ec2.EC2Instance
 	trunk    trunk.TrunkENI
 }
 
@@ -227,7 +229,7 @@ func (b *branchENIProvider) InitResource(instance ec2.EC2Instance) error {
 		return fmt.Errorf("initializing trunk, %w", err)
 	}
 	branchProviderOperationLatency.WithLabelValues(operationInitTrunk, "1").Observe(timeSinceSeconds(start))
-	b.addTrunkToCache(nodeName, trunkENI)
+	b.addTrunkToCache(nodeName, instance, trunkENI)
 	// A failed write only disables fast restore on the next controller restart.
 	b.persistCNINodeCheckpoint(nodeName, instance, trunkENI)
 	b.SubmitAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(nodeName, instanceID))
@@ -282,14 +284,16 @@ func (b *branchENIProvider) prepareTrunkForAllocation(
 // leading to all the pod events to be ignored since the node has been de initialized and hence leaking branch ENs.
 func (b *branchENIProvider) DeInitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
-	trunkENI, registered := b.getRegisteredTrunk(nodeName, instance.InstanceID())
-	if !registered {
+	b.lock.RLock()
+	entry, registered := b.trunksByInstance[instance.InstanceID()]
+	b.lock.RUnlock()
+	if !registered || entry.instance != instance {
 		// Nothing is cached for this registration, so the delayed delete would have nothing to do.
 		return nil
 	}
 	b.log.Info("will clean up resources later to allow pods to be evicted first",
 		"node name", nodeName, "cleanup after", NodeDeleteRequeueRequestDelay)
-	b.workerPool.SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(nodeName, instance.InstanceID(), trunkENI),
+	b.workerPool.SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(nodeName, instance.InstanceID(), entry.trunk),
 		NodeDeleteRequeueRequestDelay)
 	return nil
 }
@@ -551,6 +555,8 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 		trunkENI.PushENIsToFrontOfDeleteQueue(pod, branchENIs)
 		b.log.Info("pushed the ENIs to the delete queue as the node was replaced during branch ENI creation",
 			"ENI/s", branchENIs)
+		// The periodic sweep only reaches registered trunks.
+		trunkENI.DeleteCooledDownENIs()
 		return ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}, nil
 	}
 
@@ -594,7 +600,7 @@ func (b *branchENIProvider) DeleteBranchUsedByPods(nodeName string, UID string) 
 	return retry, nil
 }
 
-func (b *branchENIProvider) addTrunkToCache(nodeName string, trunkENI trunk.TrunkENI) {
+func (b *branchENIProvider) addTrunkToCache(nodeName string, instance ec2.EC2Instance, trunkENI trunk.TrunkENI) {
 	instanceID := trunkENI.InstanceID()
 	b.lock.Lock()
 	defer b.lock.Unlock()
@@ -605,7 +611,7 @@ func (b *branchENIProvider) addTrunkToCache(nodeName string, trunkENI trunk.Trun
 	if previous, ok := b.trunksByInstance[instanceID]; ok {
 		b.unindexTrunkLocked(previous)
 	}
-	b.trunksByInstance[instanceID] = trunkRegistration{nodeName, trunkENI}
+	b.trunksByInstance[instanceID] = trunkRegistration{nodeName, instance, trunkENI}
 	b.trunksByNode[nodeName] = append(b.trunksByNode[nodeName], trunkENI)
 }
 

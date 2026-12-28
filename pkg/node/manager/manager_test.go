@@ -42,6 +42,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/keymutex"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
@@ -147,6 +148,7 @@ func NewMock(ctrl *gomock.Controller, existingDataStore map[string]node.Node) Mo
 				K8sAPI: mockK8sWrapper,
 				EC2API: mockEC2APIHelper,
 			},
+			lifecycleLocks:  keymutex.NewHashed(1),
 			worker:          mockAsyncWorker,
 			resourceManager: mockResourceManager,
 			conditions:      mockConditions,
@@ -620,7 +622,8 @@ func Test_performAsyncOperation(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mock := NewMock(ctrl, map[string]node.Node{nodeName: managedNode})
+	mock := NewMock(ctrl, map[string]node.Node{})
+	mock.Manager.dataStore[nodeName] = mock.MockNode
 
 	job := AsyncOperationJob{
 		node:     mock.MockNode,
@@ -703,6 +706,7 @@ func Test_performAsyncOperation_fail_pausingHealthCheck(t *testing.T) {
 	assert.NoError(t, err)
 
 	time.Sleep(time.Second * 2)
+	mock.Manager.dataStore[nodeName] = mock.MockNode // the next event adds the node again
 	_, err = mock.Manager.performAsyncOperation(job)
 	assert.NoError(t, err)
 	time.Sleep(time.Millisecond * 100)
@@ -992,7 +996,7 @@ func replacementNode(newInstanceID string, uid types.UID) *v1.Node {
 }
 
 // The Node delete and create collapsed into one reconcile, so the cache still holds the old instance when the
-// replacement's update arrives. The old instance must be retired before the replacement is initialized.
+// replacement's update arrives. The old instance is retired and the replacement is initialized.
 func Test_UpdateNode_NodeNameReusedByNewInstance(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1014,23 +1018,10 @@ func Test_UpdateNode_NodeNameReusedByNewInstance(t *testing.T) {
 	assert.NoError(t, mock.Manager.UpdateNode(nodeName))
 
 	assert.Equal(t, newInstanceID, mock.Manager.dataStore[nodeName].GetNodeInstanceID())
-	if !assert.Len(t, jobs, 1) || !assert.Equal(t, Init, jobs[0].op) {
-		return
-	}
-	assert.Equal(t, newInstanceID, jobs[0].node.GetNodeInstanceID())
-
-	// Running the job retires the old instance first, then initializes the replacement.
-	newNode := mock_node.NewMockNode(ctrl)
-	newNode.EXPECT().GetNodeInstanceID().Return(newInstanceID).AnyTimes()
-	gomock.InOrder(
-		oldNode.EXPECT().DeleteResources(mock.MockResourceManager).Return(nil),
-		newNode.EXPECT().InitResources(mock.MockResourceManager).Return(nil),
-		newNode.EXPECT().UpdateResources(mock.MockResourceManager).Return(nil),
-	)
-	mock.MockK8sAPI.EXPECT().BroadcastEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
-	jobs[0].node = newNode
-	_, err := mock.Manager.performAsyncOperation(jobs[0])
-	assert.NoError(t, err)
+	assert.Equal(t, []AsyncOperationJob{
+		{op: Delete, node: oldNode, nodeName: nodeName},
+		{op: Init, node: mock.Manager.dataStore[nodeName], nodeName: nodeName},
+	}, jobs)
 }
 
 // NodeManager leaves ownership transfer to CNINodeReconciler, which can preserve features without retaining them
@@ -1133,15 +1124,15 @@ func Test_AddNode_WaitsForCNINodeReconcilerToCreateCNINode(t *testing.T) {
 	assert.ErrorIs(t, mock.Manager.AddNode(nodeName), ErrCNINodeNotReady)
 }
 
-// A failed Init of an instance that a new instance with the same node name already replaced must not remove the
+// A failed Init of an instance that a new instance with the same node name replaced meanwhile must not remove the
 // new instance's cached node.
 func Test_performAsyncOperation_failKeepsNodeOfNewInstance(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
 	newNode := mock_node.NewMockNode(ctrl)
-	newNode.EXPECT().GetNodeInstanceID().Return(instanceID).AnyTimes()
-	mock := NewMock(ctrl, map[string]node.Node{nodeName: newNode})
+	mock := NewMock(ctrl, map[string]node.Node{})
+	mock.Manager.dataStore[nodeName] = mock.MockNode
 
 	job := AsyncOperationJob{
 		node:     mock.MockNode,
@@ -1149,8 +1140,9 @@ func Test_performAsyncOperation_failKeepsNodeOfNewInstance(t *testing.T) {
 		op:       Init,
 	}
 
-	mock.MockNode.EXPECT().InitResources(mock.MockResourceManager).Return(&node.ErrInitResources{})
-	mock.MockNode.EXPECT().GetNodeInstanceID().Return("i-failed").AnyTimes()
+	mock.MockNode.EXPECT().InitResources(mock.MockResourceManager).Do(func(interface{}) {
+		mock.Manager.dataStore[nodeName] = newNode
+	}).Return(&node.ErrInitResources{})
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(v1Node, nil)
 	mock.MockK8sAPI.EXPECT().BroadcastEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 
@@ -1170,13 +1162,11 @@ func initNodeOfJob(t *testing.T, ctrl *gomock.Controller, mock *Mock, job AsyncO
 	initialized.EXPECT().GetNodeInstanceID().Return(instanceID).AnyTimes()
 	initialized.EXPECT().InitResources(mock.MockResourceManager).Return(nil)
 	initialized.EXPECT().UpdateResources(mock.MockResourceManager).Return(nil)
-	if job.replaced != nil {
-		job.replaced.(*mock_node.MockNode).EXPECT().DeleteResources(mock.MockResourceManager).Return(nil)
-	}
 	// Init sends a node event, which reads the node.
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(v1Node, nil).AnyTimes()
 	mock.MockK8sAPI.EXPECT().BroadcastEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	job.node = initialized
+	mock.Manager.dataStore[nodeName] = initialized
 	_, err := mock.Manager.performAsyncOperation(job)
 	assert.NoError(t, err)
 }
@@ -1203,7 +1193,7 @@ func Test_NodeNameReuseMetrics_CachedNode(t *testing.T) {
 	assert.NoError(t, mock.Manager.UpdateNode(nodeName))
 	assert.Equal(t, detected+1, testutil.ToFloat64(nodeNameReuseDetected), "detected once per new instance")
 
-	initNodeOfJob(t, ctrl, &mock, jobs[0], newInstanceID)
+	initNodeOfJob(t, ctrl, &mock, jobs[1], newInstanceID)
 	assert.Equal(t, initialized+1, testutil.ToFloat64(nodeNameReuseInitialized))
 }
 

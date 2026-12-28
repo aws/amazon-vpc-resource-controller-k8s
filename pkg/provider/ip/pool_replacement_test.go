@@ -44,11 +44,15 @@ func TestWindowsPoolReplacement(t *testing.T) {
 	for _, tc := range []struct {
 		resourceType config.ResourceType
 		resource     string
+		replacement  string
 	}{
-		{config.ResourceTypeIPv4Address, "10.0.0.2"},
-		{config.ResourceTypeIPv4Prefix, "10.0.0.16/28"},
+		{config.ResourceTypeIPv4Address, "10.0.0.2", "b"},
+		{config.ResourceTypeIPv4Prefix, "10.0.0.16/28", "b"},
+		// The same instance registers again.
+		{config.ResourceTypeIPv4Address, "10.0.0.2", "a"},
+		{config.ResourceTypeIPv4Prefix, "10.0.0.16/28", "a"},
 	} {
-		t.Run(string(tc.resourceType), func(t *testing.T) {
+		t.Run(string(tc.resourceType)+" replaced by "+tc.replacement, func(t *testing.T) {
 			m := gomock.NewController(t)
 			ec2 := mock_api.NewMockEC2APIHelper(m)
 			k8s := mock_k8s.NewMockK8sWrapper(m)
@@ -101,9 +105,9 @@ func TestWindowsPoolReplacement(t *testing.T) {
 			require.True(t, run(sweep).Requeue)
 			stale := jobsAfterFailedRefillAndDrain(t, a, refill, tc.resource)
 
-			current := initNode("b")
+			current := initNode(tc.replacement)
 			b, _ := p.GetPool("node")
-			ec2.EXPECT().AssignIPv4ResourcesAndWaitTillReady("eni-b", tc.resourceType, 1).Return([]string{tc.resource}, nil)
+			ec2.EXPECT().AssignIPv4ResourcesAndWaitTillReady("eni-"+tc.replacement, tc.resourceType, 1).Return([]string{tc.resource}, nil)
 			run(jobs[worker.OperationCreate])
 			require.Len(t, b.Introspect().WarmResources, 1)
 			require.Equal(t, config.CoolDownPeriod, run(jobs[worker.OperationProcessDeleteQueue]).RequeueAfter)
@@ -117,9 +121,9 @@ func TestWindowsPoolReplacement(t *testing.T) {
 			require.True(t, found, "old teardown removed the replacement pool")
 			require.Same(t, b, active)
 
-			ec2.EXPECT().UnassignIPv4Resources("eni-b", tc.resourceType, []string{tc.resource}).Return(errors.New("retry"))
+			ec2.EXPECT().UnassignIPv4Resources("eni-"+tc.replacement, tc.resourceType, []string{tc.resource}).Return(errors.New("retry"))
 			run(b.SetToDraining())
-			ec2.EXPECT().GetInstanceNetworkInterface(aws.String("b")).Return(nil, nil)
+			ec2.EXPECT().GetInstanceNetworkInterface(&tc.replacement).Return(nil, nil)
 			run(jobs[worker.OperationReSyncPool])
 			require.Empty(t, b.Introspect().WarmResources)
 			require.NoError(t, p.DeInitResource(current))

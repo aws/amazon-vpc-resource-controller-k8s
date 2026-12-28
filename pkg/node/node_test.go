@@ -433,6 +433,9 @@ func TestNode_InitResources_SecondProviderInitFails(t *testing.T) {
 
 	err := mock.NodeWithMock.InitResources(mock.MockResourceManager)
 	assert.NotNil(t, err)
+
+	// The failed initialization left nothing behind, so a delete does not ask for the providers again.
+	assert.NoError(t, mock.NodeWithMock.DeleteResources(mock.MockResourceManager))
 }
 
 // TestNode_DeleteResources tests that delete resources doesn't return an error when all resources are deleted without error
@@ -441,6 +444,7 @@ func TestNode_DeleteResources(t *testing.T) {
 	defer ctrl.Finish()
 
 	mock := NewMock(ctrl, 2)
+	mock.NodeWithMock.ready = true
 
 	mock.MockResourceManager.EXPECT().GetResourceProviders().Return(mock.ResourceProvider)
 
@@ -460,6 +464,7 @@ func TestNode_DeleteResources_SomeFail(t *testing.T) {
 	defer ctrl.Finish()
 
 	mock := NewMock(ctrl, 3)
+	mock.NodeWithMock.ready = true
 
 	mock.MockResourceManager.EXPECT().GetResourceProviders().Return(mock.ResourceProvider)
 
