@@ -2,6 +2,7 @@ package crds
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -24,6 +25,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeClient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -400,8 +403,6 @@ func TestCNINodeReconcile_CreatesCNINodeForNode(t *testing.T) {
 	assert.NotContains(t, cniNode.Spec.Tags, config.NetworkInterfaceNodeIDKey)
 	assert.Equal(t, "networking", cniNode.Spec.Tags["team"])
 	assert.Equal(t, []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}, cniNode.Spec.Features)
-	_, saved := mock.Reconciler.handoffs.Load(node.Name)
-	assert.False(t, saved)
 }
 
 func TestCNINodeReconcile_TakesOverLiveCNINodeOfReplacedNode(t *testing.T) {
@@ -552,6 +553,50 @@ func TestCNINodeReconcile_LaterNodeDoesNotInheritTheSpec(t *testing.T) {
 	}
 }
 
+// An informer that missed a deletion while its watch was interrupted reports the replacement as an Update.
+func TestNodeReplacedDuringWatchInterruptionIsReconciled(t *testing.T) {
+	auto := mockNodeWithLabel.DeepCopy()
+	auto.UID = "uid-auto"
+	auto.Labels[utils.AutoComputeTypeLabelKey] = utils.AutoComputeTypeLabelValue
+	standard := mockNodeWithLabel.DeepCopy()
+	standard.UID = "uid-standard"
+	for _, tc := range []struct {
+		name     string
+		from, to *corev1.Node
+		want     bool
+	}{
+		{"Auto Mode Node replaced by a standard one", auto, standard, true},
+		{"standard Node replaced by an Auto Mode one", standard, auto, false},
+		{"same Node", standard, standard.DeepCopy(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, standardNodeJoined.Update(event.UpdateEvent{ObjectOld: tc.from, ObjectNew: tc.to}))
+		})
+	}
+}
+
+// The API server can create the CNINode although the client gets an error. The spec saved for it is then not needed.
+func TestCNINodeReconcile_LostCreateResponseDropsTheHandoff(t *testing.T) {
+	node := mockNodeWithLabel.DeepCopy()
+	node.UID, node.ResourceVersion = "uid-current", ""
+	r := &NewCNINodeMock(gomock.NewController(t), node).Reconciler
+	created := r.Client
+	r.Client = interceptor.NewClient(created.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			require.NoError(t, c.Create(ctx, obj, opts...))
+			return errors.New("response lost")
+		},
+	})
+	r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
+	r.handoffs.Store(node.Name, cniNodeHandoff{nodeUID: node.UID})
+	_, err := r.Reconcile(t.Context(), reconcileRequest)
+	require.ErrorContains(t, err, "response lost")
+	_, err = r.Reconcile(t.Context(), reconcileRequest)
+	require.NoError(t, err)
+	_, saved := r.handoffs.Load(node.Name)
+	require.False(t, saved)
+}
+
 func TestSkipCNINodeCreationForTerminatingNode(t *testing.T) {
 	node := mockNodeWithLabel.DeepCopy()
 	now := metav1.Now()
@@ -592,6 +637,8 @@ func TestCNINodeReconcile_PreservesSpecDuringRepair(t *testing.T) {
 	require.NoError(t, r.Get(ctx, reconcileRequest.NamespacedName, actual))
 	assert.True(t, metav1.IsControlledBy(actual, node))
 	assert.Equal(t, original.Spec, actual.Spec)
+	_, err = r.Reconcile(ctx, reconcileRequest)
+	require.NoError(t, err)
 	_, saved := r.handoffs.Load(node.Name)
 	assert.False(t, saved)
 }

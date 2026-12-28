@@ -202,13 +202,10 @@ func (k *k8sWrapper) AdvertiseCapacityIfNotSet(nodeName, instanceID, resourceNam
 		newNode.Status.Capacity[v1.ResourceName(resourceName)] = resource.MustParse(strconv.Itoa(capacity))
 
 		// The patch carries the UID instead of the resource version, which kubelet changes too often for a lagging cache.
+		// The API server rejects it as invalid once another Node has the name.
 		base := node.DeepCopy()
 		base.UID = ""
-		err := k.cacheClient.Status().Patch(k.context, newNode, client.MergeFrom(base))
-		if errors.IsInvalid(err) {
-			return nil // another Node has the name now, so this write is superseded
-		}
-		return err
+		return k.cacheClient.Status().Patch(k.context, newNode, client.MergeFrom(base))
 	})
 
 	if err != nil {

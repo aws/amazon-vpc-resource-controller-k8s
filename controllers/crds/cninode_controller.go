@@ -162,8 +162,8 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		err := r.createCNINodeForNode(ctx, node)
 		if errors.IsAlreadyExists(err) {
-			// The cache said NotFound but another writer recreated the object in the gap. Keep the handoff
-			// and re-evaluate against the object that won.
+			// The cache said NotFound but another writer recreated the object in the gap. Re-evaluate against
+			// the object that won.
 			return ctrl.Result{Requeue: true}, nil
 		}
 		if err != nil {
@@ -174,11 +174,11 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			return ctrl.Result{}, err
 		}
-		r.handoffs.Delete(req.Name)
 		return ctrl.Result{}, nil
 	}
 
 	if cniNode.DeletionTimestamp.IsZero() {
+		r.handoffs.Delete(req.Name)
 		if nodeFound && utils.OwnedByReplacedNode(cniNode.OwnerReferences, node) {
 			// Older aws-node versions can publish features just once at startup.
 			takenOver := cniNode.DeepCopy()
@@ -261,6 +261,21 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	return ctrl.Result{}, nil
 }
 
+// standardNodeJoined admits the event of a standard Node that is new under its name
+var standardNodeJoined = predicate.Funcs{
+	CreateFunc: func(event event.CreateEvent) bool {
+		node, ok := event.Object.(*v1.Node)
+		return ok && !utils.IsAutoModeNode(node)
+	},
+	// An informer that missed a deletion while its watch was interrupted reports the replacement as an Update.
+	UpdateFunc: func(event event.UpdateEvent) bool {
+		node, ok := event.ObjectNew.(*v1.Node)
+		return ok && event.ObjectOld.GetUID() != node.UID && !utils.IsAutoModeNode(node)
+	},
+	DeleteFunc:  func(event event.DeleteEvent) bool { return false },
+	GenericFunc: func(event event.GenericEvent) bool { return false },
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *CNINodeReconciler) SetupWithManager(mgr ctrl.Manager, maxNodeConcurrentReconciles int) error {
 	if !prometheusRegistered {
@@ -270,15 +285,7 @@ func (r *CNINodeReconciler) SetupWithManager(mgr ctrl.Manager, maxNodeConcurrent
 		For(&v1alpha1.CNINode{}).
 		Watches(&v1.Node{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 			return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
-		}), builder.WithPredicates(predicate.Funcs{
-			CreateFunc: func(event event.CreateEvent) bool {
-				node, ok := event.Object.(*v1.Node)
-				return ok && !utils.IsAutoModeNode(node)
-			},
-			UpdateFunc:  func(event event.UpdateEvent) bool { return false },
-			DeleteFunc:  func(event event.DeleteEvent) bool { return false },
-			GenericFunc: func(event event.GenericEvent) bool { return false },
-		})).
+		}), builder.WithPredicates(standardNodeJoined)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: maxNodeConcurrentReconciles}).
 		Complete(r)
 }

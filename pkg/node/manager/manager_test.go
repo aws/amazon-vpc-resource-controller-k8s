@@ -16,6 +16,7 @@ package manager
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/node"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
@@ -1021,6 +1023,48 @@ func Test_UpdateNode_NodeNameReusedByNewInstance(t *testing.T) {
 		{op: Delete, node: oldNode, nodeName: nodeName},
 		{op: Init, node: mock.Manager.dataStore[nodeName], nodeName: nodeName},
 	}, jobs)
+}
+
+// The old instance is retired before any step for the new one that can wait or fail, so that neither its queued jobs nor
+// pod events for the new Node reach its resources. The wait must not retire or log it again.
+func Test_NodeNameReuseRetiresOldInstanceBeforeNewOneIsReady(t *testing.T) {
+	waiting := func(k8sAPI *mock_k8s.MockK8sWrapper) {
+		k8sAPI.EXPECT().GetCNINode(gomock.Any()).
+			Return(nil, apierrors.NewNotFound(schema.GroupResource{Resource: "cninodes"}, nodeName)).AnyTimes()
+	}
+	noENIConfig := func(k8sAPI *mock_k8s.MockK8sWrapper) {
+		k8sAPI.EXPECT().GetCNINode(gomock.Any()).Return(&rcV1alpha1.CNINode{}, nil).AnyTimes()
+		k8sAPI.EXPECT().GetENIConfig(eniConfigName).Return(nil, mockError).AnyTimes()
+	}
+	for name, tc := range map[string]struct {
+		prepare func(*mock_k8s.MockK8sWrapper)
+		process func(*manager) error
+	}{
+		"update, CNINode not ready": {waiting, func(m *manager) error { return m.UpdateNode(nodeName) }},
+		"add, CNINode not ready":    {waiting, func(m *manager) error { return m.AddNode(nodeName) }},
+		"update, no ENIConfig":      {noENIConfig, func(m *manager) error { return m.UpdateNode(nodeName) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := NewMock(gomock.NewController(t), map[string]node.Node{nodeName: managedNode})
+			reuseLogs := 0
+			mock.Manager.Log = funcr.New(func(_, args string) {
+				if strings.Contains(args, "node name was reused") {
+					reuseLogs++
+				}
+			}, funcr.Options{})
+			replacement := replacementNode("i-0fedcba09876543210", "uid-new")
+			replacement.Labels[config.CustomNetworkingLabel] = eniConfigName
+			mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(replacement, nil).AnyTimes()
+			tc.prepare(mock.MockK8sAPI)
+			mock.MockWorker.EXPECT().SubmitJob(AsyncOperationJob{op: Delete, node: managedNode, nodeName: nodeName})
+
+			for range 2 {
+				assert.Error(t, tc.process(&mock.Manager))
+				assert.NotContains(t, mock.Manager.dataStore, nodeName)
+			}
+			assert.Equal(t, 1, reuseLogs)
+		})
+	}
 }
 
 // NodeManager leaves ownership transfer to CNINodeReconciler, which can preserve features without retaining them

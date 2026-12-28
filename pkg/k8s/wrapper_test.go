@@ -455,14 +455,16 @@ func TestAdvertiseCapacityWithLaggingNodeCache(t *testing.T) {
 				},
 			})
 			wrapper := &k8sWrapper{cacheClient: lagging, apiReader: base, context: t.Context()}
-			require.NoError(t, wrapper.AdvertiseCapacityIfNotSet(nodeName, "i-00000000000000000", mockResourceName, 9))
+			err := wrapper.AdvertiseCapacityIfNotSet(nodeName, "i-00000000000000000", mockResourceName, 9)
 			require.Equal(t, 1, patches)
 
 			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(live), live))
 			capacity := live.Status.Capacity[v1.ResourceName(mockResourceName)]
 			if liveUID == cached.UID {
+				require.NoError(t, err)
 				require.EqualValues(t, 9, capacity.Value())
 			} else {
+				require.True(t, errors.IsInvalid(err))
 				require.True(t, capacity.IsZero(), "the capacity went to the Node that reused the name")
 			}
 		})

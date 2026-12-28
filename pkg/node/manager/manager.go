@@ -191,27 +191,41 @@ func (m *manager) AddNode(nodeName string) error {
 		return fmt.Errorf("failed to add node %s, doesn't exist in cache anymore", nodeName)
 	}
 
-	cachedNode, nodeFound := m.dataStore[k8sNode.Name]
-	if nodeFound {
-		if cachedNode.GetNodeInstanceID() == utils.GetNodeInstanceID(k8sNode) {
-			m.Log.Info("node is already processed, not processing add event again", "node name", k8sNode.Name)
-			return nil
-		}
-		return m.addNode(k8sNode, cachedNode)
+	if _, found := m.currentNode(k8sNode); found {
+		m.Log.Info("node is already processed, not processing add event again", "node name", k8sNode.Name)
+		return nil
 	}
-	return m.addNode(k8sNode, nil)
+	return m.addNode(k8sNode)
 }
 
-// addNode adds the node with the manager lock held, and retires a previous Node instance with the same name.
-func (m *manager) addNode(k8sNode *v1.Node, replaced node.Node) error {
+// currentNode returns the cached node of the given Node's instance. It retires the cached node of another instance, so
+// that nothing uses it while the new one waits for its CNINode. The caller holds the manager lock.
+func (m *manager) currentNode(k8sNode *v1.Node) (node.Node, bool) {
+	cachedNode, found := m.dataStore[k8sNode.Name]
+	instanceID := utils.GetNodeInstanceID(k8sNode)
+	if !found || cachedNode.GetNodeInstanceID() == instanceID {
+		return cachedNode, found
+	}
+	if cachedNode.GetNodeInstanceID() != "" {
+		m.Log.Info("node name was reused by a new instance, replacing the cached node", "node name", k8sNode.Name,
+			"replaced instance", cachedNode.GetNodeInstanceID(), "instance", instanceID)
+	}
+	m.retireNode(k8sNode.Name, cachedNode)
+	return nil, false
+}
+
+// retireNode removes the node from the data store and cleans up its resources. The caller holds the manager lock.
+func (m *manager) retireNode(nodeName string, cachedNode node.Node) {
+	delete(m.dataStore, nodeName)
+	if cachedNode.IsManaged() {
+		m.worker.SubmitJob(AsyncOperationJob{op: Delete, node: cachedNode, nodeName: nodeName})
+	}
+}
+
+// addNode adds the node with the manager lock held
+func (m *manager) addNode(k8sNode *v1.Node) error {
 	nodeName := k8sNode.Name
 	log := m.Log.WithValues("node name", nodeName, "request", "add")
-	replacedManaged := replaced != nil && replaced.IsManaged()
-	instanceID := utils.GetNodeInstanceID(k8sNode)
-	if replaced != nil && replaced.GetNodeInstanceID() != "" && instanceID != "" {
-		log.Info("node name was reused by a new instance, replacing the cached node",
-			"replaced instance", replaced.GetNodeInstanceID(), "instance", instanceID)
-	}
 
 	var newNode node.Node
 
@@ -238,6 +252,7 @@ func (m *manager) addNode(k8sNode *v1.Node, replaced node.Node) error {
 		}
 		m.dataStore[nodeName] = newNode
 		log.Info("node added as a managed node")
+		m.worker.SubmitJob(AsyncOperationJob{op: Init, node: newNode, nodeName: nodeName})
 	} else {
 		newNode = node.NewUnManagedNode(m.Log, k8sNode.Name, utils.GetNodeInstanceID(k8sNode),
 			utils.GetNodeOS(k8sNode))
@@ -245,12 +260,6 @@ func (m *manager) addNode(k8sNode *v1.Node, replaced node.Node) error {
 		log.V(1).Info("node added as an un-managed node")
 	}
 
-	if replacedManaged {
-		m.worker.SubmitJob(AsyncOperationJob{op: Delete, node: replaced, nodeName: nodeName})
-	}
-	if shouldManage {
-		m.worker.SubmitJob(AsyncOperationJob{op: Init, node: newNode, nodeName: nodeName})
-	}
 	return nil
 }
 
@@ -292,12 +301,9 @@ func (m *manager) UpdateNode(nodeName string) error {
 
 	log := m.Log.WithValues("node name", nodeName, "request", "update")
 
-	cachedNode, found := m.dataStore[nodeName]
+	cachedNode, found := m.currentNode(k8sNode)
 	if !found {
-		return m.addNode(k8sNode, nil)
-	}
-	if cachedNode.GetNodeInstanceID() != utils.GetNodeInstanceID(k8sNode) {
-		return m.addNode(k8sNode, cachedNode)
+		return m.addNode(k8sNode)
 	}
 
 	var op AsyncOperation
@@ -379,15 +385,7 @@ func (m *manager) DeleteNode(nodeName string) error {
 		log.Info("node not found in the data store, ignoring the event")
 		return nil
 	}
-	delete(m.dataStore, nodeName)
-
-	if cachedNode.IsManaged() {
-		m.worker.SubmitJob(AsyncOperationJob{
-			op:       Delete,
-			node:     cachedNode,
-			nodeName: nodeName,
-		})
-	}
+	m.retireNode(nodeName, cachedNode)
 
 	log.Info("node removed from data store")
 
