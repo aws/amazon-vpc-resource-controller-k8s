@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
@@ -377,9 +378,10 @@ func TestCNINodeReconcile_CreatesCNINodeForNode(t *testing.T) {
 
 	node := mockNodeWithLabel.DeepCopy()
 	node.UID = "uid-current"
+	node.Spec.ProviderID = "aws:///us-west-2a/i-current"
 	mock := NewCNINodeMock(ctrl, node)
-	mock.Reconciler.handoffs.Store(node.Name, cniNodeHandoff{
-		nodeUID: node.UID,
+	mock.Reconciler.handoffs.Store(node.Name, &cniNodeHandoff{
+		instanceID: "i-current",
 		spec: v1alpha1.CNINodeSpec{
 			Features: []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}},
 			Tags: map[string]string{
@@ -507,50 +509,95 @@ func TestCNINodeReconcile_AutoModeNodeReusesStandardNodeName(t *testing.T) {
 	}
 }
 
-// The spec is carried over only to the Node that existed when the CNINode was finalized. A Node that takes the name
-// later can have security groups for pods turned off, and its agent never removes a feature it did not publish.
-func TestCNINodeReconcile_LaterNodeDoesNotInheritTheSpec(t *testing.T) {
-	for name, finalizedFor := range map[string]types.UID{
-		"no Node at finalization": "", "another Node at finalization": "uid-earlier",
+// finalizedCNINode returns a reconciler that has finalized the CNINode of a node name, with the given instance in its
+// checkpoint and, unless empty, a live Node of the given instance. That Node is gone when it returns.
+func finalizedCNINode(t *testing.T, checkpoint, live string) *CNINodeReconciler {
+	t.Helper()
+	ctx := t.Context()
+	cniNode := &v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            mockName,
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: mockName, UID: "uid-deleted"}},
+			Finalizers:      []string{config.NodeTerminationFinalizer},
+		},
+		Spec: v1alpha1.CNINodeSpec{Features: []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}},
+	}
+	if checkpoint != "" {
+		cniNode.Status.NodeNetworkState = &v1alpha1.NodeNetworkState{InstanceID: checkpoint}
+	}
+	r := &NewCNINodeMock(gomock.NewController(t), cniNode).Reconciler
+	r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
+	node := nodeOfInstance(live)
+	if live != "" {
+		require.NoError(t, r.Create(ctx, node))
+	}
+	require.NoError(t, r.Delete(ctx, cniNode))
+	_, err := r.Reconcile(ctx, reconcileRequest)
+	require.NoError(t, err)
+	require.True(t, apierrors.IsNotFound(r.Get(ctx, reconcileRequest.NamespacedName, &v1alpha1.CNINode{})))
+	if live != "" {
+		require.NoError(t, r.Delete(ctx, node))
+	}
+	// The event of the CNINode deletion.
+	_, err = r.Reconcile(ctx, reconcileRequest)
+	require.NoError(t, err)
+	return r
+}
+
+func nodeOfInstance(instanceID string) *corev1.Node {
+	node := mockNodeWithLabel.DeepCopy()
+	node.UID, node.ResourceVersion = types.UID("uid-"+instanceID), ""
+	if instanceID != "" {
+		node.Spec.ProviderID = "aws:///us-west-2a/" + instanceID
+	}
+	return node
+}
+
+// The spec is carried over only to the instance it was finalized for. Its agent can still be running and publish its
+// features just once, while another instance can have security groups for pods turned off.
+func TestCNINodeReconcile_HandsTheSpecOverToTheSameInstance(t *testing.T) {
+	for name, tc := range map[string]struct {
+		checkpoint, live string // at finalization
+		later            string
+		want             bool
+	}{
+		"same instance registers again":       {checkpoint: "i-a", later: "i-a", want: true},
+		"different instance":                  {checkpoint: "i-a", later: "i-b"},
+		"no checkpoint":                       {later: "i-a"},
+		"no instance ID anywhere":             {},
+		"live Node, same instance":            {checkpoint: "i-a", live: "i-b", later: "i-b", want: true},
+		"live Node, different instance":       {checkpoint: "i-a", live: "i-b", later: "i-c"},
+		"live Node, instance it had replaced": {checkpoint: "i-a", live: "i-b", later: "i-a"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			node := mockNodeWithLabel.DeepCopy()
-			node.UID, node.ResourceVersion = finalizedFor, ""
-			cniNode := &v1alpha1.CNINode{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            node.Name,
-					OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: node.Name, UID: "uid-replaced"}},
-					Finalizers:      []string{config.NodeTerminationFinalizer},
-				},
-				Spec: v1alpha1.CNINodeSpec{Features: []v1alpha1.Feature{
-					{Name: v1alpha1.SecurityGroupsForPods}, {Name: v1alpha1.CustomNetworking, Value: "zone-a"},
-				}},
-			}
-			r := &NewCNINodeMock(gomock.NewController(t), cniNode).Reconciler
-			r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
-			if finalizedFor != "" {
-				require.NoError(t, r.Create(ctx, node))
-			}
-			require.NoError(t, r.Delete(ctx, cniNode))
-			_, err := r.Reconcile(ctx, reconcileRequest)
-			require.NoError(t, err)
-			require.True(t, apierrors.IsNotFound(r.Get(ctx, reconcileRequest.NamespacedName, &v1alpha1.CNINode{})))
-
-			if finalizedFor != "" {
-				require.NoError(t, r.Delete(ctx, node))
-			}
-			later := mockNodeWithLabel.DeepCopy()
-			later.UID, later.ResourceVersion = "uid-later", ""
-			require.NoError(t, r.Create(ctx, later))
-			_, err = r.Reconcile(ctx, reconcileRequest)
+			r := finalizedCNINode(t, tc.checkpoint, tc.live)
+			require.NoError(t, r.Create(t.Context(), nodeOfInstance(tc.later)))
+			_, err := r.Reconcile(t.Context(), reconcileRequest)
 			require.NoError(t, err)
 			created := &v1alpha1.CNINode{}
-			require.NoError(t, r.Get(ctx, reconcileRequest.NamespacedName, created))
-			require.Equal(t, later.UID, created.OwnerReferences[0].UID)
-			require.Empty(t, created.Spec.Features)
+			require.NoError(t, r.Get(t.Context(), reconcileRequest.NamespacedName, created))
+			if tc.want {
+				require.Equal(t, []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}}, created.Spec.Features)
+			} else {
+				require.Empty(t, created.Spec.Features)
+			}
 		})
 	}
+}
+
+// Most nodes that are gone at finalization never register again.
+func TestCNINodeReconcile_HandoffOfAGoneNodeExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := finalizedCNINode(t, "i-a", "")
+		time.Sleep(5*time.Minute - time.Second)
+		synctest.Wait()
+		_, saved := r.handoffs.Load(mockName)
+		require.True(t, saved)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		_, saved = r.handoffs.Load(mockName)
+		require.False(t, saved)
+	})
 }
 
 // An informer that missed a deletion while its watch was interrupted reports the replacement as an Update.
@@ -588,7 +635,7 @@ func TestCNINodeReconcile_LostCreateResponseDropsTheHandoff(t *testing.T) {
 		},
 	})
 	r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
-	r.handoffs.Store(node.Name, cniNodeHandoff{nodeUID: node.UID})
+	r.handoffs.Store(node.Name, &cniNodeHandoff{})
 	_, err := r.Reconcile(t.Context(), reconcileRequest)
 	require.ErrorContains(t, err, "response lost")
 	_, err = r.Reconcile(t.Context(), reconcileRequest)

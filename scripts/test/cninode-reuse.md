@@ -55,7 +55,14 @@ In the third spec, a temporary admission policy blocks the creation of the new C
 When the test prints **Switch the VPC RC leader now**, switch the leader within three minutes.
 Do not change the Lease or restart `aws-node`.
 
-Known limit: an IPv6 `aws-node` version that publishes its features only at startup loses Security Groups for Pods if the leader changes between deletion and recreation of the CNINode.
+## Known limits
+
+These apply to `aws-node` versions that publish their features only at startup.
+The controller then carries the features over to the new CNINode of the same instance, in the memory of the current leader.
+
+- If the leader changes between deletion and recreation of the CNINode, the node loses Security Groups for Pods.
+- The same happens if the instance registers again more than five minutes after its CNINode was deleted.
+
 Upgrading or restarting `aws-node` repairs it.
 
 ## Clean up an interrupted run
