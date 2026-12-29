@@ -158,6 +158,7 @@ func TestIpv4Provider_DeletePrivateIPv4AndUpdatePool(t *testing.T) {
 
 	ipv4Provider := getMockIpProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
 	ipv4Provider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, false)
 	resourcesToDelete := []string{ip1, ip2}
@@ -190,6 +191,7 @@ func TestIpv4Provider_DeletePrivateIPv4AndUpdatePool_SomeResourceFail(t *testing
 
 	ipv4Provider := getMockIpProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
 	ipv4Provider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, false)
 	resourcesToDelete := []string{ip1, ip2}
@@ -223,6 +225,7 @@ func TestIPv4Provider_CreatePrivateIPv4AndUpdatePool(t *testing.T) {
 
 	ipv4Provider := getMockIpProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
 	ipv4Provider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, false)
 	createdResources := []string{ip1, ip2}
@@ -255,6 +258,7 @@ func TestIPv4Provider_CreatePrivateIPv4AndUpdatePool_Fail(t *testing.T) {
 
 	ipv4Provider := getMockIpProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
 	ipv4Provider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, false)
 	createdResources := []string{ip1, ip2}
@@ -285,6 +289,7 @@ func TestIpv4Provider_ReSyncPool(t *testing.T) {
 
 	ipv4Provider := getMockIpProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true).Times(2)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
 	ipv4Provider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, false)
 	resources := []string{ip1, ip2}
@@ -536,4 +541,44 @@ func TestIpv4Provider_Introspect(t *testing.T) {
 func getMockIpProvider() ipv4Provider {
 	return ipv4Provider{instanceProviderAndPool: map[string]*ResourceProviderAndPool{},
 		log: zap.New(zap.UseDevMode(true)).WithName("ip provider")}
+}
+
+// A job of a pool that was retired after the job looked it up does nothing, and teardown retires the pool.
+func TestPoolIsRetiredWithItsRegistration(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockPool, instance := mock_pool.NewMockPool(ctrl), mock_ec2.NewMockEC2Instance(ctrl)
+	instance.EXPECT().Name().Return(nodeName)
+	p := getMockIpProvider()
+	p.putInstanceProviderAndPool(nodeName, instance, mockPool, nil, nodeCapacity, false)
+
+	mockPool.EXPECT().Use().Return(nil, false)
+	_, err := p.ProcessAsyncJob(&worker.WarmPoolJob{Pool: mockPool, NodeName: nodeName, Operations: worker.OperationProcessDeleteQueue})
+	assert.NoError(t, err)
+
+	mockPool.EXPECT().Retire().Do(func() {
+		_, found := p.GetPool(nodeName) // also proves that the provider lock is free for the jobs Retire waits for
+		assert.False(t, found)
+	})
+	assert.NoError(t, p.DeInitResource(instance))
+}
+
+// The job holds the pool while it changes the instance in EC2, and until the pool has the result.
+func TestPoolIsUsedDuringTheEC2Call(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockPool, mockManager := mock_pool.NewMockPool(ctrl), mock_eni.NewMockENIManager(ctrl)
+	p := getMockIpProvider()
+	p.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, false)
+	inUse := false
+	mockPool.EXPECT().Use().DoAndReturn(func() (func(), bool) {
+		inUse = true
+		return func() { inUse = false }, true
+	})
+	mockManager.EXPECT().DeleteIPV4Resource(gomock.Any(), config.ResourceTypeIPv4Address, gomock.Any(), gomock.Any()).
+		Do(func(_, _, _, _ interface{}) { assert.True(t, inUse) }).Return(nil, nil)
+	mockPool.EXPECT().UpdatePool(gomock.Any(), true, gomock.Any()).
+		Do(func(_, _, _ interface{}) { assert.True(t, inUse) }).Return(false)
+
+	_, err := p.ProcessAsyncJob(&worker.WarmPoolJob{Pool: mockPool, NodeName: nodeName, Operations: worker.OperationDeleted})
+	assert.NoError(t, err)
+	assert.False(t, inUse)
 }

@@ -14,11 +14,14 @@
 package manager
 
 import (
+	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	rcV1alpha1 "github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 	mock_pod "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/k8s/pod"
+	mock_node "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/node"
 	mock_provider "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/provider"
 	mock_worker "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/worker"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
@@ -29,6 +32,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -178,8 +182,46 @@ func TestDeleteOfARegistrationThatNeverInitialized(t *testing.T) {
 		config.ResourceNamePodENI: mock_provider.NewMockResourceProvider(ctrl),
 	}).AnyTimes()
 	superseded := node.NewManagedNode(logr.Discard(), nodeName, instanceID, config.OSLinux, mock.MockK8sAPI, mock.MockEC2API)
+	mock.Manager.retired[nodeName] = []node.Node{superseded}
 	for _, op := range []AsyncOperation{Init, Delete} {
 		_, err := mock.Manager.performAsyncOperation(AsyncOperationJob{op: op, node: superseded, nodeName: nodeName})
 		require.NoError(t, err)
 	}
+}
+
+// Both Windows pools of every earlier registration must be drained before the first provider of the new one reads EC2,
+// whichever job comes first. An error of the cleanup is logged although the Init succeeds.
+func TestInitCleansUpEarlierRegistrationsFirst(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	first, second, current := mock_node.NewMockNode(ctrl), mock_node.NewMockNode(ctrl), mock_node.NewMockNode(ctrl)
+	for id, n := range map[string]*mock_node.MockNode{"i-first": first, "i-second": second} {
+		n.EXPECT().GetNodeInstanceID().Return(id).AnyTimes()
+		n.EXPECT().IsManaged().Return(true).AnyTimes()
+	}
+	mock := NewMock(ctrl, map[string]node.Node{nodeName: first})
+	var logged []string
+	mock.Manager.Log = funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
+	mock.MockWorker.EXPECT().SubmitJob(gomock.Any()).Times(2)
+	require.NoError(t, mock.Manager.DeleteNode(nodeName))
+	mock.Manager.dataStore[nodeName] = second
+	require.NoError(t, mock.Manager.DeleteNode(nodeName))
+	mock.Manager.dataStore[nodeName] = current
+
+	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(v1Node, nil)
+	mock.MockK8sAPI.EXPECT().BroadcastEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
+	gomock.InOrder(
+		first.EXPECT().DeleteResources(mock.MockResourceManager).Return(errors.New("cleanup failed")),
+		second.EXPECT().DeleteResources(mock.MockResourceManager).Return(nil),
+		current.EXPECT().InitResources(mock.MockResourceManager).Return(nil),
+		current.EXPECT().UpdateResources(mock.MockResourceManager).Return(nil),
+	)
+	for _, job := range []AsyncOperationJob{
+		{op: Init, node: current, nodeName: nodeName},
+		{op: Delete, node: first, nodeName: nodeName},
+		{op: Delete, node: second, nodeName: nodeName},
+	} {
+		_, err := mock.Manager.performAsyncOperation(job)
+		require.NoError(t, err)
+	}
+	require.Contains(t, strings.Join(logged, "\n"), "cleanup failed")
 }

@@ -70,8 +70,15 @@ func TestWarmResourceHandler_HandleCreate(t *testing.T) {
 	podCopy := pod.DeepCopy()
 
 	mockProvider.EXPECT().GetPool(nodeName).Return(mockPool, true)
-	mockPool.EXPECT().AssignResource(uid).Return(ipAddress, true, nil)
-	mockPodAPI.EXPECT().AnnotatePod(pod.Namespace, pod.Name, types.UID(uid), resourceName, ipAddress).Return(nil)
+	// The pool is in use from before the assignment until the annotation is written.
+	inUse := false
+	mockPool.EXPECT().Use().DoAndReturn(func() (func(), bool) {
+		inUse = true
+		return func() { inUse = false }, true
+	})
+	mockPool.EXPECT().AssignResource(uid).Do(func(string) { assert.True(t, inUse) }).Return(ipAddress, true, nil)
+	mockPodAPI.EXPECT().AnnotatePod(pod.Namespace, pod.Name, types.UID(uid), resourceName, ipAddress).
+		Do(func(_, _ string, _ types.UID, _, _ string) { assert.True(t, inUse) }).Return(nil)
 	mockK8sWrapper.EXPECT().BroadcastEvent(podCopy, ReasonResourceAllocated, gomock.Any(), v1.EventTypeNormal)
 
 	mockPool.EXPECT().ReconcilePool().Return(job)
@@ -81,6 +88,19 @@ func TestWarmResourceHandler_HandleCreate(t *testing.T) {
 
 	_, err := handler.HandleCreate(1, podCopy)
 	assert.NoError(t, err)
+	assert.False(t, inUse)
+}
+
+func TestWarmResourceHandler_HandleCreate_PoolRetired(t *testing.T) {
+	handler, _, _, mockProvider, mockPool := getHandlerAndMocks(gomock.NewController(t))
+	podCopy := pod.DeepCopy()
+	delete(podCopy.Annotations, config.ResourceNameIPAddress)
+	mockProvider.EXPECT().GetPool(nodeName).Return(mockPool, true)
+	mockPool.EXPECT().Use().Return(nil, false)
+
+	result, err := handler.HandleCreate(1, podCopy)
+	assert.NoError(t, err)
+	assert.True(t, result.Requeue)
 }
 
 func TestWarmResourceHandler_PoolEmpty(t *testing.T) {
@@ -91,6 +111,7 @@ func TestWarmResourceHandler_PoolEmpty(t *testing.T) {
 	podCopy := pod.DeepCopy()
 
 	mockProvider.EXPECT().GetPool(nodeName).Return(mockPool, true)
+	mockPool.EXPECT().Use().Return(func() {}, true)
 	mockPool.EXPECT().AssignResource(uid).Return("", true, pool.ErrWarmPoolEmpty)
 	mockK8sWrapper.EXPECT().BroadcastEvent(podCopy, ReasonResourceAllocationFailed, gomock.Any(), v1.EventTypeWarning)
 	mockPool.EXPECT().ReconcilePool().Return(job)

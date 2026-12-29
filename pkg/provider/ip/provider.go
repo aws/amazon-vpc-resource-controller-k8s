@@ -14,6 +14,7 @@
 package ip
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/condition"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	rcHealthz "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/healthz"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s/pod"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/pool"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/ip/eni"
@@ -32,7 +34,9 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/worker"
 
 	"github.com/go-logr/logr"
+	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 )
@@ -61,9 +65,7 @@ type ResourceProviderAndPool struct {
 	// lock guards the struct
 	lock sync.RWMutex
 	// instance identifies the node registration that owns the pool; the same EC2 instance can register again
-	instance ec2.EC2Instance
-	// jobs is held for reading by running pool jobs, which change the instance's addresses in EC2
-	jobs         sync.RWMutex
+	instance     ec2.EC2Instance
 	eniManager   eni.ENIManager
 	resourcePool pool.Pool
 	// capacity is stored so that it can be advertised when node is updated
@@ -89,11 +91,6 @@ func NewIPv4Provider(log logr.Logger, apiWrapper api.Wrapper,
 func (p *ipv4Provider) InitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
 
-	// An earlier registration of the same instance can still change the addresses read below.
-	if earlier, found := p.getInstanceProviderAndPool(nodeName); found {
-		p.retire(nodeName, earlier)
-	}
-
 	eniManager := eni.NewENIManager(instance)
 	ipV4Resources, err := eniManager.InitResources(p.apiWrapper.EC2API)
 	if err != nil || ipV4Resources == nil {
@@ -113,7 +110,7 @@ func (p *ipv4Provider) InitResource(instance ec2.EC2Instance) error {
 		presentIPSet[ip] = struct{}{}
 	}
 
-	pods, err := p.apiWrapper.PodAPI.GetRunningPodsOnNode(nodeName)
+	pods, err := RunningPodsOnNode(p.apiWrapper.PodAPI, nodeName)
 	if err != nil {
 		return err
 	}
@@ -202,23 +199,18 @@ func (p *ipv4Provider) InitResource(instance ec2.EC2Instance) error {
 
 func (p *ipv4Provider) DeInitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
-	if entry, found := p.getInstanceProviderAndPool(nodeName); found && entry.instance == instance {
-		p.retire(nodeName, entry)
-	}
-	return nil
-}
-
-// retire removes the entry from the cache and waits for its running jobs. The jobs take the provider lock, so it is
-// released before the wait.
-func (p *ipv4Provider) retire(nodeName string, entry *ResourceProviderAndPool) {
 	p.lock.Lock()
-	if p.instanceProviderAndPool[nodeName] == entry {
-		delete(p.instanceProviderAndPool, nodeName)
+	entry := p.instanceProviderAndPool[nodeName]
+	if entry == nil || entry.instance != instance {
+		p.lock.Unlock()
+		return nil
 	}
+	delete(p.instanceProviderAndPool, nodeName)
 	p.lock.Unlock()
 
-	entry.jobs.Lock()
-	defer entry.jobs.Unlock()
+	// The pool's jobs take the provider lock, so it is released before the wait.
+	entry.resourcePool.Retire()
+	return nil
 }
 
 // UpdateResourceCapacity updates the resource capacity based on the type of instance
@@ -322,11 +314,11 @@ func (p *ipv4Provider) ProcessAsyncJob(job interface{}) (ctrl.Result, error) {
 	if !found || entry.resourcePool != warmPoolJob.Pool {
 		return ctrl.Result{}, nil
 	}
-	entry.jobs.RLock()
-	defer entry.jobs.RUnlock()
-	if current, _ := p.getInstanceProviderAndPool(warmPoolJob.NodeName); current != entry {
-		return ctrl.Result{}, nil // retired while the job waited for the lock
+	release, ok := entry.resourcePool.Use()
+	if !ok {
+		return ctrl.Result{}, nil
 	}
+	defer release()
 
 	switch warmPoolJob.Operations {
 	case worker.OperationCreate:
@@ -385,6 +377,35 @@ func (p *ipv4Provider) updatePoolAndReconcileIfRequired(resourcePool pool.Pool, 
 			p.SubmitAsyncJob(job)
 		}
 	}
+}
+
+// RunningPodsOnNode returns the running pods on the node with their address annotation. The informer can still miss an
+// address that an earlier registration of the instance wrote, so a pod without the one it requests is read again.
+func RunningPodsOnNode(podAPI pod.PodClientAPIWrapper, nodeName string) ([]v1.Pod, error) {
+	pods, err := podAPI.GetRunningPodsOnNode(nodeName)
+	if err != nil {
+		return nil, err
+	}
+	for i := range pods {
+		_, annotated := pods[i].Annotations[config.ResourceNameIPAddress]
+		if annotated || !lo.ContainsBy(pods[i].Spec.Containers, func(container v1.Container) bool {
+			_, requested := container.Resources.Requests[config.ResourceNameIPAddress]
+			return requested
+		}) {
+			continue
+		}
+		live, err := podAPI.GetPodFromAPIServer(context.Background(), pods[i].Namespace, pods[i].Name)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if live.UID == pods[i].UID {
+			pods[i].Annotations = live.Annotations
+		}
+	}
+	return pods, nil
 }
 
 // putInstanceProviderAndPool stores the node's instance provider and pool to the cache

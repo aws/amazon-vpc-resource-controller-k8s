@@ -63,9 +63,7 @@ type ResourceProviderAndPool struct {
 	// lock guards the struct
 	lock sync.RWMutex
 	// instance identifies the node registration that owns the pool; the same EC2 instance can register again
-	instance ec2.EC2Instance
-	// jobs is held for reading by running pool jobs, which change the instance's addresses in EC2
-	jobs         sync.RWMutex
+	instance     ec2.EC2Instance
 	eniManager   eni.ENIManager
 	resourcePool pool.Pool
 	// capacity is stored so that it can be advertised when node is updated
@@ -91,11 +89,6 @@ func NewIPv4PrefixProvider(log logr.Logger, apiWrapper api.Wrapper, workerPool w
 func (p *ipv4PrefixProvider) InitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
 
-	// An earlier registration of the same instance can still change the addresses read below.
-	if earlier, found := p.getInstanceProviderAndPool(nodeName); found {
-		p.retire(nodeName, earlier)
-	}
-
 	eniManager := eni.NewENIManager(instance)
 	ipV4Resources, err := eniManager.InitResources(p.apiWrapper.EC2API)
 	if err != nil || ipV4Resources == nil {
@@ -114,7 +107,7 @@ func (p *ipv4PrefixProvider) InitResource(instance ec2.EC2Instance) error {
 		presentSecondaryIPSet[ip] = struct{}{}
 	}
 
-	pods, err := p.apiWrapper.PodAPI.GetRunningPodsOnNode(nodeName)
+	pods, err := ip.RunningPodsOnNode(p.apiWrapper.PodAPI, nodeName)
 	if err != nil {
 		return err
 	}
@@ -203,23 +196,18 @@ func (p *ipv4PrefixProvider) InitResource(instance ec2.EC2Instance) error {
 
 func (p *ipv4PrefixProvider) DeInitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
-	if entry, found := p.getInstanceProviderAndPool(nodeName); found && entry.instance == instance {
-		p.retire(nodeName, entry)
-	}
-	return nil
-}
-
-// retire removes the entry from the cache and waits for its running jobs. The jobs take the provider lock, so it is
-// released before the wait.
-func (p *ipv4PrefixProvider) retire(nodeName string, entry *ResourceProviderAndPool) {
 	p.lock.Lock()
-	if p.instanceProviderAndPool[nodeName] == entry {
-		delete(p.instanceProviderAndPool, nodeName)
+	entry := p.instanceProviderAndPool[nodeName]
+	if entry == nil || entry.instance != instance {
+		p.lock.Unlock()
+		return nil
 	}
+	delete(p.instanceProviderAndPool, nodeName)
 	p.lock.Unlock()
 
-	entry.jobs.Lock()
-	defer entry.jobs.Unlock()
+	// The pool's jobs take the provider lock, so it is released before the wait.
+	entry.resourcePool.Retire()
+	return nil
 }
 
 func (p *ipv4PrefixProvider) UpdateResourceCapacity(instance ec2.EC2Instance) error {
@@ -299,11 +287,11 @@ func (p *ipv4PrefixProvider) ProcessAsyncJob(job interface{}) (ctrl.Result, erro
 	if !found || entry.resourcePool != warmPoolJob.Pool {
 		return ctrl.Result{}, nil
 	}
-	entry.jobs.RLock()
-	defer entry.jobs.RUnlock()
-	if current, _ := p.getInstanceProviderAndPool(warmPoolJob.NodeName); current != entry {
-		return ctrl.Result{}, nil // retired while the job waited for the lock
+	release, ok := entry.resourcePool.Use()
+	if !ok {
+		return ctrl.Result{}, nil
 	}
+	defer release()
 
 	switch warmPoolJob.Operations {
 	case worker.OperationCreate:

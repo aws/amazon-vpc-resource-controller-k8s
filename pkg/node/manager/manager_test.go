@@ -144,6 +144,7 @@ func NewMock(ctrl *gomock.Controller, existingDataStore map[string]node.Node) Mo
 	return Mock{
 		Manager: manager{
 			dataStore: existingDataStore,
+			retired:   map[string][]node.Node{},
 			Log:       zap.New(),
 			wrapper: api.Wrapper{
 				K8sAPI: mockK8sWrapper,
@@ -470,24 +471,26 @@ func Test_UpdateNode_ManagedToUnManaged(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mock := NewMock(ctrl, map[string]node.Node{nodeName: managedNode})
-
-	job := AsyncOperationJob{
-		op:       Delete,
-		nodeName: nodeName,
-		node:     managedNode, // should pass the older cached value, instead of new node
-	}
+	mock := NewMock(ctrl, map[string]node.Node{})
+	mock.Manager.dataStore[nodeName] = mock.MockNode
+	mock.MockNode.EXPECT().IsManaged().Return(true).AnyTimes()
+	mock.MockNode.EXPECT().GetNodeInstanceID().Return(instanceID).AnyTimes()
 
 	updatedNode := v1Node.DeepCopy()
 	updatedNode.Labels = map[string]string{}
 
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(updatedNode, nil)
-	mock.MockWorker.EXPECT().SubmitJob(gomock.All(NewAsyncOperationMatcher(job)))
+	var submitted interface{}
+	mock.MockWorker.EXPECT().SubmitJob(AsyncOperationJob{op: Delete, node: mock.MockNode, nodeName: nodeName}).
+		Do(func(job interface{}) { submitted = job })
 
 	err := mock.Manager.UpdateNode(nodeName)
 	assert.NoError(t, err)
 	assert.Contains(t, mock.Manager.dataStore, nodeName)
 	assert.True(t, AreNodesEqual(mock.Manager.dataStore[nodeName], unManagedNode))
+	mock.MockNode.EXPECT().DeleteResources(mock.MockResourceManager).Return(nil)
+	_, err = mock.Manager.performAsyncOperation(submitted)
+	assert.NoError(t, err)
 }
 
 func Test_UpdateNode_UnManagedToManaged(t *testing.T) {
@@ -648,6 +651,7 @@ func Test_performAsyncOperation(t *testing.T) {
 	assert.NoError(t, err)
 
 	job.op = Delete
+	mock.Manager.retired[nodeName] = []node.Node{mock.MockNode}
 	mock.MockNode.EXPECT().DeleteResources(mock.MockResourceManager).Return(nil)
 	_, err = mock.Manager.performAsyncOperation(job)
 	assert.NoError(t, err)

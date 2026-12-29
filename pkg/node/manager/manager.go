@@ -51,6 +51,8 @@ type manager struct {
 	// dataStore is the in memory data store of the current managed/un-managed node for each
 	// Kubernetes Node name. A replaced Node is retained by its async job, not by this cache.
 	dataStore map[string]node.Node
+	// retired holds, per node name, the managed nodes whose resources are not cleaned up yet
+	retired map[string][]node.Node
 	// resourceManager provides the resource provider for all supported resources
 	resourceManager resource.ResourceManager
 	// wrapper around the clients for all APIs used by controller
@@ -124,6 +126,7 @@ func NewNodeManager(logger logr.Logger, resourceManager resource.ResourceManager
 		resourceManager:   resourceManager,
 		Log:               logger,
 		dataStore:         make(map[string]node.Node),
+		retired:           make(map[string][]node.Node),
 		wrapper:           wrapper,
 		lifecycleLocks:    keymutex.NewHashed(lifecycleLockCount),
 		worker:            worker,
@@ -218,6 +221,7 @@ func (m *manager) currentNode(k8sNode *v1.Node) (node.Node, bool) {
 func (m *manager) retireNode(nodeName string, cachedNode node.Node) {
 	delete(m.dataStore, nodeName)
 	if cachedNode.IsManaged() {
+		m.retired[nodeName] = append(m.retired[nodeName], cachedNode)
 		m.worker.SubmitJob(AsyncOperationJob{op: Delete, node: cachedNode, nodeName: nodeName})
 	}
 }
@@ -327,11 +331,10 @@ func (m *manager) UpdateNode(nodeName string) error {
 		op = Init
 	case ManagedToUnManaged:
 		log.Info("node was being managed earlier, will be added as un-managed node now")
-		// Change the node in cache, but for de initializing all resource providers
-		// pass the async job the older cached value instead
+		m.retireNode(nodeName, cachedNode)
 		m.dataStore[nodeName] = node.NewUnManagedNode(m.Log, k8sNode.Name,
 			utils.GetNodeInstanceID(k8sNode), utils.GetNodeOS(k8sNode))
-		op = Delete
+		return nil
 	case StillManaged:
 		// We only need to update the Subnet for Managed Node. This subnet is required for creating
 		// Branch ENIs when user is using Custom Networking. In future, we should move this to
@@ -461,6 +464,7 @@ func (m *manager) performAsyncOperation(job interface{}) (ctrl.Result, error) {
 
 	m.lifecycleLocks.LockKey(asyncJob.nodeName)
 	defer m.lifecycleLocks.UnlockKey(asyncJob.nodeName)
+	m.cleanUpRetired(asyncJob.nodeName)
 	if asyncJob.op != Delete && !m.isCurrent(asyncJob) {
 		log.V(1).Info("skipping the operation of a superseded node registration")
 		return ctrl.Result{}, nil
@@ -492,7 +496,7 @@ func (m *manager) performAsyncOperation(job interface{}) (ctrl.Result, error) {
 	case Update:
 		err = asyncJob.node.UpdateResources(m.resourceManager)
 	case Delete:
-		err = asyncJob.node.DeleteResources(m.resourceManager)
+		// cleanUpRetired has done it
 	default:
 		m.Log.V(1).Info("no operation operation requested",
 			"node", asyncJob.nodeName)
@@ -576,6 +580,22 @@ func (m *manager) customNetworkEnabledInCNINode(node *v1.Node) (bool, error) {
 		}
 	}
 	return false, err
+}
+
+// cleanUpRetired cleans up all earlier registrations of the node name, whichever of its jobs runs first. The caller
+// holds the lifecycle lock.
+func (m *manager) cleanUpRetired(nodeName string) {
+	m.lock.Lock()
+	retired := m.retired[nodeName]
+	delete(m.retired, nodeName)
+	m.lock.Unlock()
+
+	for _, earlier := range retired {
+		if err := earlier.DeleteResources(m.resourceManager); err != nil {
+			m.Log.Error(err, "failed to clean up an earlier registration of the node", "node", nodeName,
+				"instance", earlier.GetNodeInstanceID())
+		}
+	}
 }
 
 // isCurrent returns true if the job's node is still the registration cached for its name

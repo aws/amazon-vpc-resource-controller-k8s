@@ -47,6 +47,10 @@ type Pool interface {
 	UpdatePool(job *worker.WarmPoolJob, didSucceed bool, prefixAvailable bool) (shouldReconcile bool)
 	ReSync(resources []string)
 	worker.WarmPool
+	// Use keeps Retire waiting until release is called. It returns false once the pool is retired.
+	Use() (release func(), ok bool)
+	// Retire admits no new users and waits for the current ones
+	Retire()
 	ProcessCoolDownQueue() bool
 	SetToDraining() *worker.WarmPoolJob
 	SetToActive(warmPoolConfig *config.WarmPoolConfig) *worker.WarmPoolJob
@@ -54,6 +58,10 @@ type Pool interface {
 }
 
 type pool struct {
+	// use is held for reading while the pool's resources are changed in EC2 or given to a pod
+	use sync.RWMutex
+	// retired is guarded by use
+	retired bool
 	// log is the logger initialized with the pool details
 	log logr.Logger
 	// capacity is the max number of resources that can be allocated from this pool
@@ -123,6 +131,22 @@ func NewResourcePool(log logr.Logger, poolConfig *config.WarmPoolConfig, usedRes
 		isPDPool:       isPDPool,
 	}
 	return pool
+}
+
+func (p *pool) Use() (func(), bool) {
+	p.use.RLock()
+	if p.retired {
+		p.use.RUnlock()
+		return nil, false
+	}
+	return p.use.RUnlock, true
+}
+
+func (p *pool) Retire() {
+	p.use.Lock()
+	defer p.use.Unlock()
+
+	p.retired = true
 }
 
 // ReSync syncs state of upstream with the local pool. If local resources have additional

@@ -149,6 +149,18 @@ func (mr *MockPoolMockRecorder) ReconcilePool() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReconcilePool", reflect.TypeOf((*MockPool)(nil).ReconcilePool))
 }
 
+// Retire mocks base method.
+func (m *MockPool) Retire() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Retire")
+}
+
+// Retire indicates an expected call of Retire.
+func (mr *MockPoolMockRecorder) Retire() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Retire", reflect.TypeOf((*MockPool)(nil).Retire))
+}
+
 // SetToActive mocks base method.
 func (m *MockPool) SetToActive(arg0 *config.WarmPoolConfig) *worker.WarmPoolJob {
 	m.ctrl.T.Helper()
@@ -189,4 +201,19 @@ func (m *MockPool) UpdatePool(arg0 *worker.WarmPoolJob, arg1, arg2 bool) bool {
 func (mr *MockPoolMockRecorder) UpdatePool(arg0, arg1, arg2 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdatePool", reflect.TypeOf((*MockPool)(nil).UpdatePool), arg0, arg1, arg2)
+}
+
+// Use mocks base method.
+func (m *MockPool) Use() (func(), bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Use")
+	ret0, _ := ret[0].(func())
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// Use indicates an expected call of Use.
+func (mr *MockPoolMockRecorder) Use() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Use", reflect.TypeOf((*MockPool)(nil).Use))
 }

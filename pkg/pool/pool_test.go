@@ -15,6 +15,7 @@ package pool
 
 import (
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -1132,4 +1133,29 @@ func TestCalcSecondaryIPDeviation_MinIPTargetAndWarmIPTargetSet_ExpectedDeviatio
 			assert.Equal(t, tc.expectedDeviation, deviation)
 		})
 	}
+}
+
+func TestPool_RetireWaitsForItsUsers(t *testing.T) {
+	p := getMockPool(poolConfig, usedResources, warmPoolResources, 5, false)
+	release, ok := p.Use()
+	assert.True(t, ok)
+
+	retired := make(chan struct{})
+	go func() {
+		p.Retire()
+		close(retired)
+	}()
+	for p.use.TryRLock() { // fails once Retire waits
+		p.use.RUnlock()
+		runtime.Gosched()
+	}
+	select {
+	case <-retired:
+		assert.Fail(t, "the pool was retired while it was used")
+	default:
+	}
+	release()
+	<-retired
+	_, ok = p.Use()
+	assert.False(t, ok)
 }

@@ -66,6 +66,13 @@ func (w *warmResourceHandler) HandleCreate(_ int, pod *v1.Pod) (ctrl.Result, err
 		return ctrl.Result{}, nil
 	}
 
+	// The next registration of the node reads the annotations, so its pool must wait until this one is written.
+	release, ok := resourcePool.Use()
+	if !ok {
+		return ctrl.Result{Requeue: true, RequeueAfter: RequeueAfterWhenWPEmpty}, nil
+	}
+	defer release()
+
 	log := w.log.WithValues("UID", string(pod.UID), "namespace",
 		pod.Namespace, "name", pod.Name)
 
