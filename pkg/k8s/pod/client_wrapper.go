@@ -72,6 +72,7 @@ type PodClientAPIWrapper interface {
 	GetPod(namespace string, name string) (*v1.Pod, error)
 	ListPods(nodeName string) (*v1.PodList, error)
 	AnnotatePod(podNamespace string, podName string, uid types.UID, key string, val string) error
+	RemoveAnnotation(podNamespace string, podName string, uid types.UID, key string) error
 	GetPodFromAPIServer(ctx context.Context, namespace string, name string) (*v1.Pod, error)
 	GetRunningPodsOnNode(nodeName string) ([]v1.Pod, error)
 }
@@ -180,6 +181,25 @@ func (p *podClientAPIWrapper) AnnotatePod(podNamespace string, podName string, u
 	}
 
 	return err
+}
+
+// RemoveAnnotation removes the annotation from the pod. It reads the pod from the API server, because the informer can miss
+// an annotation written just before. A pod that is gone, was recreated or has no such annotation needs no change.
+func (p *podClientAPIWrapper) RemoveAnnotation(podNamespace string, podName string, uid types.UID, key string) error {
+	ctx := context.Background()
+
+	return client.IgnoreNotFound(retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		pod, err := p.GetPodFromAPIServer(ctx, podNamespace, podName)
+		if err != nil {
+			return err
+		}
+		if _, annotated := pod.Annotations[key]; !annotated || pod.UID != uid {
+			return nil
+		}
+		newPod := pod.DeepCopy()
+		delete(newPod.Annotations, key)
+		return p.client.Patch(ctx, newPod, client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{}))
+	}))
 }
 
 // GetPod returns the pod object using the client cache

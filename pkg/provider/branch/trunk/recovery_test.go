@@ -58,7 +58,7 @@ func newRestoredTrunk(t *testing.T, ctrl *gomock.Controller, pods []v1.Pod) (*tr
 
 	helper := mock_api.NewMockEC2APIHelper(ctrl)
 	trunk := NewTrunkENI(zap.New(), instance, helper).(*trunkENI)
-	assert.NoError(t, trunk.InitTrunk(pods))
+	assert.NoError(t, trunk.InitTrunk(pods, func([]v1.Pod) error { return nil }))
 	return trunk, helper, instance
 }
 
@@ -235,7 +235,7 @@ func TestColdInitTrunkNeedsNoPreparation(t *testing.T) {
 	helper.EXPECT().WaitForNetworkInterfaceStatusChange(&trunkId, string(ec2types.AttachmentStatusAttached)).Return(nil)
 	helper.EXPECT().GetBranchNetworkInterface(&trunkId).Return(nil, nil)
 
-	require.NoError(t, trunk.InitTrunk(nil))
+	require.NoError(t, trunk.InitTrunk(nil, func([]v1.Pod) error { return nil }))
 	require.False(t, trunk.NeedsPreparation())
 }
 
@@ -640,7 +640,7 @@ func TestColdInitTrunkReportsConfigDrift(t *testing.T) {
 	helper.EXPECT().GetBranchNetworkInterface(&trunkId).Return(nil, nil)
 	sgBefore, subnetBefore := trunkDriftCounts(t)
 
-	require.NoError(t, trunk.InitTrunk(nil))
+	require.NoError(t, trunk.InitTrunk(nil, func([]v1.Pod) error { return nil }))
 
 	sgAfter, subnetAfter := trunkDriftCounts(t)
 	assert.Equal(t, float64(1), sgAfter-sgBefore)

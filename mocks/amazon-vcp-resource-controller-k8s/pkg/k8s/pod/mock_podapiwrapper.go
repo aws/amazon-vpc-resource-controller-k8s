@@ -122,3 +122,17 @@ func (mr *MockPodClientAPIWrapperMockRecorder) ListPods(arg0 interface{}) *gomoc
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListPods", reflect.TypeOf((*MockPodClientAPIWrapper)(nil).ListPods), arg0)
 }
+
+// RemoveAnnotation mocks base method.
+func (m *MockPodClientAPIWrapper) RemoveAnnotation(arg0, arg1 string, arg2 types.UID, arg3 string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemoveAnnotation", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RemoveAnnotation indicates an expected call of RemoveAnnotation.
+func (mr *MockPodClientAPIWrapperMockRecorder) RemoveAnnotation(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveAnnotation", reflect.TypeOf((*MockPodClientAPIWrapper)(nil).RemoveAnnotation), arg0, arg1, arg2, arg3)
+}

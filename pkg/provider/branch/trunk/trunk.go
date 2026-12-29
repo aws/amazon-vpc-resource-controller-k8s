@@ -97,8 +97,9 @@ var (
 )
 
 type TrunkENI interface {
-	// InitTrunk initializes trunk interface
-	InitTrunk(pods []v1.Pod) error
+	// InitTrunk initializes trunk interface. beforeCreate is called with the pods before a trunk is created, and no trunk
+	// is created if it fails
+	InitTrunk(pods []v1.Pod, beforeCreate func(pods []v1.Pod) error) error
 	// CreateAndAssociateBranchENIs creates and associate branch interface/s to trunk interface
 	CreateAndAssociateBranchENIs(pod *v1.Pod, securityGroups []string, eniCount int) ([]*ENIDetails, error)
 	// PrepareForAllocation verifies restored branch state; it returns the instance only after cold init, and every error is a *PreparationDeferred.
@@ -247,7 +248,7 @@ func PrometheusRegister() {
 	}
 }
 
-func (t *trunkENI) InitTrunk(podList []v1.Pod) error {
+func (t *trunkENI) InitTrunk(podList []v1.Pod, beforeCreate func(pods []v1.Pod) error) error {
 	restoredTrunkENIID := t.instance.RestoredTrunkENIID()
 	if restoredTrunkENIID != "" {
 		state := t.buildAnnotationBranchState(podList)
@@ -255,14 +256,14 @@ func (t *trunkENI) InitTrunk(podList []v1.Pod) error {
 		t.log.V(1).Info("restored trunk identity from CNINode checkpoint", "trunk", restoredTrunkENIID)
 		return nil
 	}
-	if err := t.coldInit(podList); err != nil {
+	if err := t.coldInit(podList, beforeCreate); err != nil {
 		return err
 	}
 	t.prepared.Store(true)
 	return nil
 }
 
-func (t *trunkENI) coldInit(podList []v1.Pod) error {
+func (t *trunkENI) coldInit(podList []v1.Pod, beforeCreate func(pods []v1.Pod) error) error {
 	instanceID := t.instance.InstanceID()
 	log := t.log.WithValues("request", "initialize", "instance ID", instanceID)
 	var trunk ec2types.InstanceNetworkInterface
@@ -274,6 +275,10 @@ func (t *trunkENI) coldInit(podList []v1.Pod) error {
 		if err != nil {
 			trunkENIOperationsErrCount.WithLabelValues("describe_instance_nw_interface").Inc()
 			return err
+		}
+		// A running instance has a primary interface, so an empty answer does not show that there is no trunk.
+		if len(nwInterfaces) == 0 {
+			return fmt.Errorf("received no network interfaces of instance %s from EC2", instanceID)
 		}
 	}
 	trunkENIID := ""
@@ -303,6 +308,11 @@ func (t *trunkENI) coldInit(podList []v1.Pod) error {
 			trunkENIOperationsErrCount.WithLabelValues("find_free_index").Inc()
 			log.Error(err, "failed to find free device index")
 			return err
+		}
+		if beforeCreate != nil {
+			if err := beforeCreate(podList); err != nil {
+				return err
+			}
 		}
 		// Trunk ENI doesn't need to have security group timeout as applied on primary ENI or branch ENIs as it is not a endpoint used in connection
 		trunk, err := t.ec2ApiHelper.CreateAndAttachNetworkInterface(&instanceID, aws.String(t.instance.SubnetID()),

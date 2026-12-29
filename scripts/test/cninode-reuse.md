@@ -58,7 +58,12 @@ Do not change the Lease or restart `aws-node`.
 
 ## Known limits
 
-These apply to `aws-node` versions that publish their features only at startup.
+A pod can stay bound to a node name while a new instance takes it.
+The controller removes the old branch ENI from such a pod before it creates the trunk of the new instance, and gives it a new one afterwards.
+If that instance already has a trunk when the controller first initializes it, for example from a launch template or from an earlier controller version, the pod keeps the branch ENI of the old instance and has no network.
+Delete the pod.
+
+The following limits apply to `aws-node` versions that publish their features only at startup.
 The controller carries the features over to the new CNINode only if the Node exists when the controller releases the old one, and only in the memory of the current leader.
 In these cases the node loses Security Groups for Pods, until `aws-node` is upgraded or restarted:
 

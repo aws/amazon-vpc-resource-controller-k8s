@@ -226,7 +226,7 @@ func prepareInitResourceSuccess(
 	mockPodAPI.EXPECT().GetRunningPodsOnNode(NodeName).Return(nil, nil)
 	mockInstance.EXPECT().TakeNetworkInterfaces().Return(nil)
 	mockEC2API.EXPECT().GetInstanceNetworkInterface(&instanceID).
-		Return([]ec2types.InstanceNetworkInterface{}, nil)
+		Return([]ec2types.InstanceNetworkInterface{{InterfaceType: aws.String("interface")}}, nil)
 	mockInstance.EXPECT().GetHighestUnusedDeviceIndex().Return(freeIndex, nil)
 	mockInstance.EXPECT().SubnetID().Return(subnetID)
 	mockInstance.EXPECT().CurrentInstanceSecurityGroups().Return(securityGroups)
@@ -1482,7 +1482,7 @@ func TestBranchENIProvider_DeletesBranchENICreatedOnAReplacedTrunk(t *testing.T)
 	ec2API := mock_api.NewMockEC2APIHelper(ctrl)
 	ec2API.EXPECT().GetBranchNetworkInterface(gomock.Any()).Return(nil, nil)
 	replaced := trunk.NewTrunkENI(provider.log, instance, ec2API)
-	require.NoError(t, replaced.InitTrunk(nil))
+	require.NoError(t, replaced.InitTrunk(nil, func([]v1.Pod) error { return nil }))
 	current := mock_trunk.NewMockTrunkENI(ctrl)
 	current.EXPECT().InstanceID().Return("i-same").AnyTimes()
 

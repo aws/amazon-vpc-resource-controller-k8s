@@ -80,7 +80,7 @@ func newRestoredTrunkForProvider(
 	t.Helper()
 	helper := mock_api.NewMockEC2APIHelper(ctrl)
 	trunkENI := trunk.NewTrunkENI(zap.New(), restoredInstanceForProvider(t), helper)
-	require.NoError(t, trunkENI.InitTrunk(pods))
+	require.NoError(t, trunkENI.InitTrunk(pods, func([]v1.Pod) error { return nil }))
 	return trunkENI, helper
 }
 

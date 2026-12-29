@@ -117,7 +117,7 @@ func (t *trunkENI) prepareBranchState(
 			}
 			return nil, fmt.Errorf("loading instance for cold initialization: %w", err)
 		}
-		if err := t.coldInit(pods); err != nil {
+		if err := t.coldInit(pods, nil); err != nil {
 			return nil, fmt.Errorf("cold initializing restored trunk: %w", err)
 		}
 		// Cold init succeeded, so the instance answered and a rejected checkpoint was a real

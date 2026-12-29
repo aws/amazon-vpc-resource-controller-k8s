@@ -202,7 +202,9 @@ func (b *branchENIProvider) InitResource(instance ec2.EC2Instance) error {
 		return err
 	}
 
-	if err := trunkENI.InitTrunk(podList); err != nil {
+	// A branch ENI belongs to an instance with a trunk, so without one the annotations name branch ENIs of an earlier
+	// instance. Remove them before the trunk exists, because the agent waits for it before it starts such a pod.
+	if err := trunkENI.InitTrunk(podList, b.removeBranchENIAnnotations); err != nil {
 		// If it's an AWS Error, get the exit code without the error message to avoid
 		// broadcasting multiple different messaged events
 
@@ -235,6 +237,21 @@ func (b *branchENIProvider) InitResource(instance ec2.EC2Instance) error {
 	b.SubmitAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(nodeName, instanceID))
 	b.log.Info("initialized the resource provider successfully")
 	utils.SendNodeEventWithNodeName(b.apiWrapper.K8sAPI, nodeName, utils.NodeTrunkInitiatedReason, "The node has trunk interface initialized successfully", v1.EventTypeNormal, b.log)
+	return nil
+}
+
+// removeBranchENIAnnotations makes the pods get a new branch ENI with their next pod event
+func (b *branchENIProvider) removeBranchENIAnnotations(pods []v1.Pod) error {
+	for _, pod := range pods {
+		// The informer can lag, so a pod that requests a branch ENI is checked even if it shows no annotation.
+		if !utils.PodHasENIRequest(&pod) {
+			continue
+		}
+		b.log.Info("removing any branch ENI of an earlier instance from the pod", "namespace", pod.Namespace, "name", pod.Name)
+		if err := b.apiWrapper.PodAPI.RemoveAnnotation(pod.Namespace, pod.Name, pod.UID, config.ResourceNamePodENI); err != nil {
+			return fmt.Errorf("removing the branch ENI of an earlier instance from pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+	}
 	return nil
 }
 

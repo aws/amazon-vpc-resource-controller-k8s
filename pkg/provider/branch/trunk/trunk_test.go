@@ -828,7 +828,7 @@ func TestTrunkENI_InitTrunk(t *testing.T) {
 				f.mockInstance.EXPECT().RestoredTrunkENIID().Return("")
 				f.mockInstance.EXPECT().TakeNetworkInterfaces().Return(nil)
 				f.mockInstance.EXPECT().CurrentInstanceSecurityGroups().Return(SecurityGroups)
-				f.mockEC2APIHelper.EXPECT().GetInstanceNetworkInterface(&InstanceId).Return([]awsEc2Types.InstanceNetworkInterface{}, nil)
+				f.mockEC2APIHelper.EXPECT().GetInstanceNetworkInterface(&InstanceId).Return([]awsEc2Types.InstanceNetworkInterface{{InterfaceType: aws.String("interface")}}, nil)
 				f.mockInstance.EXPECT().GetHighestUnusedDeviceIndex().Return(freeIndex, nil)
 				f.mockInstance.EXPECT().SubnetID().Return(SubnetId)
 				f.mockEC2APIHelper.EXPECT().CreateAndAttachNetworkInterface(&InstanceId, &SubnetId, SecurityGroups, f.trunkENI.nodeIDTag,
@@ -854,6 +854,18 @@ func TestTrunkENI_InitTrunk(t *testing.T) {
 			asserts: nil,
 		},
 		{
+			name: "ErrWhen_NoNWInterface, verifies no trunk is created when EC2 returns no interfaces",
+			prepare: func(f *fields) {
+				f.mockInstance.EXPECT().InstanceID().Return(InstanceId)
+				f.mockInstance.EXPECT().RestoredTrunkENIID().Return("")
+				f.mockInstance.EXPECT().TakeNetworkInterfaces().Return(nil)
+				f.mockEC2APIHelper.EXPECT().GetInstanceNetworkInterface(&InstanceId).Return([]awsEc2Types.InstanceNetworkInterface{}, nil)
+			},
+			args:    args{podList: []v1.Pod{*MockPod2}},
+			wantErr: true,
+			asserts: nil,
+		},
+		{
 			name: "GetTrunkError, verifies error is returned when get trunkENI call fails",
 			prepare: func(f *fields) {
 				f.mockInstance.EXPECT().InstanceID().Return(InstanceId)
@@ -871,7 +883,7 @@ func TestTrunkENI_InitTrunk(t *testing.T) {
 				f.mockInstance.EXPECT().InstanceID().Return(InstanceId)
 				f.mockInstance.EXPECT().RestoredTrunkENIID().Return("")
 				f.mockInstance.EXPECT().TakeNetworkInterfaces().Return(nil)
-				f.mockEC2APIHelper.EXPECT().GetInstanceNetworkInterface(&InstanceId).Return([]awsEc2Types.InstanceNetworkInterface{}, nil)
+				f.mockEC2APIHelper.EXPECT().GetInstanceNetworkInterface(&InstanceId).Return([]awsEc2Types.InstanceNetworkInterface{{InterfaceType: aws.String("interface")}}, nil)
 				f.mockInstance.EXPECT().GetHighestUnusedDeviceIndex().Return(int32(0), MockError)
 			},
 			args:    args{podList: []v1.Pod{*MockPod2}},
@@ -978,7 +990,7 @@ func TestTrunkENI_InitTrunk(t *testing.T) {
 			if tt.prepare != nil {
 				tt.prepare(&f)
 			}
-			err := f.trunkENI.InitTrunk(tt.args.podList)
+			err := f.trunkENI.InitTrunk(tt.args.podList, func([]v1.Pod) error { return nil })
 			assert.Equal(t, err != nil, tt.wantErr)
 			if tt.asserts != nil {
 				tt.asserts(&f)
