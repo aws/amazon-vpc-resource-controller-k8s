@@ -623,6 +623,31 @@ func TestNodeReplacedDuringWatchInterruptionIsReconciled(t *testing.T) {
 }
 
 // The API server can create the CNINode although the client gets an error. The spec saved for it is then not needed.
+// Each handoff has its own expiry, which starts when it is saved and leaves a later handoff of the name alone.
+func TestCNINodeReconcile_LaterHandoffKeepsItsOwnExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := finalizedCNINode(t, "i-a", "")
+		time.Sleep(3 * time.Minute)
+		require.NoError(t, r.Create(t.Context(), nodeOfInstance("i-a")))
+		cniNode := &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{
+			Name: mockName, Finalizers: []string{config.NodeTerminationFinalizer},
+		}}
+		require.NoError(t, r.Create(t.Context(), cniNode))
+		require.NoError(t, r.Delete(t.Context(), cniNode))
+		_, err := r.Reconcile(t.Context(), reconcileRequest)
+		require.NoError(t, err)
+
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		_, saved := r.handoffs.Load(mockName)
+		require.True(t, saved, "the expiry of the first handoff removed the second one")
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		_, saved = r.handoffs.Load(mockName)
+		require.False(t, saved)
+	})
+}
+
 func TestCNINodeReconcile_LostCreateResponseDropsTheHandoff(t *testing.T) {
 	node := mockNodeWithLabel.DeepCopy()
 	node.UID, node.ResourceVersion = "uid-current", ""

@@ -160,9 +160,6 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if missing {
 		if !nodeFound || !node.DeletionTimestamp.IsZero() {
-			if saved, ok := r.handoffs.Load(req.Name); ok {
-				time.AfterFunc(handoffExpiry, func() { r.handoffs.CompareAndDelete(req.Name, saved) })
-			}
 			return ctrl.Result{}, nil
 		}
 		err := r.createCNINodeForNode(ctx, node)
@@ -262,7 +259,9 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	if instanceID != "" {
-		r.handoffs.Store(req.Name, &cniNodeHandoff{instanceID: instanceID, spec: cniNode.Spec})
+		saved := &cniNodeHandoff{instanceID: instanceID, spec: cniNode.Spec}
+		r.handoffs.Store(req.Name, saved)
+		time.AfterFunc(handoffExpiry, func() { r.handoffs.CompareAndDelete(req.Name, saved) })
 	} else {
 		r.handoffs.Delete(req.Name)
 	}

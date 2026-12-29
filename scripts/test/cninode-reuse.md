@@ -62,6 +62,7 @@ The controller then carries the features over to the new CNINode of the same ins
 
 - If the leader changes between deletion and recreation of the CNINode, the node loses Security Groups for Pods.
 - The same happens if the instance registers again more than five minutes after its CNINode was deleted.
+- The same happens if the controller had not stored the checkpoint of the instance in the old CNINode, or if the new Node has no provider ID yet when its CNINode is created.
 
 Upgrading or restarting `aws-node` repairs it.
 
