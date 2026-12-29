@@ -30,6 +30,7 @@ scripts/test/run-cninode-reuse.sh --allow-instance-replacement
 The runner checks the account, the cluster endpoint and CA, the current context, the group and the Security Groups for Pods setting before it changes anything.
 Then it passes `-cninode-allow-instance-replacement` and the group's ARN to the suite.
 All four specs must run and pass.
+The first and the third one need an `aws-node` version that publishes its features periodically, see the known limits.
 
 1. **Same instance.**
    Delete the Node and restart its kubelet, so that it registers again within the 60 second cleanup delay of the old registration.
@@ -58,13 +59,13 @@ Do not change the Lease or restart `aws-node`.
 ## Known limits
 
 These apply to `aws-node` versions that publish their features only at startup.
-The controller then carries the features over to the new CNINode of the same instance, in the memory of the current leader.
+The controller carries the features over to the new CNINode only if the Node exists when the controller releases the old one, and only in the memory of the current leader.
+In these cases the node loses Security Groups for Pods, until `aws-node` is upgraded or restarted:
 
-- If the leader changes between deletion and recreation of the CNINode, the node loses Security Groups for Pods.
-- The same happens if the instance registers again more than five minutes after its CNINode was deleted.
-- The same happens if the controller had not stored the checkpoint of the instance in the old CNINode, or if the new Node has no provider ID yet when its CNINode is created.
-
-Upgrading or restarting `aws-node` repairs it.
+- The same instance registers again, and its CNINode was deleted while no Node existed.
+- Another finalizer holds the old CNINode until a new instance has the name.
+  Its `aws-node` can see the features on the old CNINode and then not write them again.
+- The leader changes between deletion and recreation of the CNINode.
 
 ## Clean up an interrupted run
 

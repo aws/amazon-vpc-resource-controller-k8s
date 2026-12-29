@@ -18,7 +18,6 @@ import (
 	"maps"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 	ec2API "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2/api"
@@ -32,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -81,19 +81,16 @@ type CNINodeReconciler struct {
 	vpcId              string
 	finalizerManager   k8s.FinalizerManager
 	newResourceCleaner func(nodeID string, eC2Wrapper ec2API.EC2Wrapper, vpcID string) cleanup.ResourceCleaner
-	// handoffs holds the *cniNodeHandoff of a finalized CNINode per node name
+	// handoffs holds, per node name, the cniNodeHandoff of a CNINode finalized while its Node exists
 	handoffs sync.Map
 }
 
-// cniNodeHandoff carries the spec of a finalized CNINode over to the one recreated for the same instance, because older
-// agents publish their features only once and keep running when the instance registers again.
+// cniNodeHandoff carries the spec of a finalized CNINode over to the one recreated for the same Node, because older
+// agents publish their features only once.
 type cniNodeHandoff struct {
-	instanceID string
-	spec       v1alpha1.CNINodeSpec
+	nodeUID types.UID
+	spec    v1alpha1.CNINodeSpec
 }
-
-// handoffExpiry is how long a handoff waits for a Node. Most nodes that are gone never register again.
-const handoffExpiry = 5 * time.Minute
 
 func NewCNINodeReconciler(
 	client client.Client,
@@ -133,6 +130,9 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	missing := errors.IsNotFound(err)
+	if !missing && cniNode.DeletionTimestamp.IsZero() {
+		r.handoffs.Delete(req.Name)
+	}
 
 	// Skip CNINodes owned by another controller (e.g. EKS Auto Mode). The owning
 	// controller is responsible for the object's tags, finalizers, status, and
@@ -160,6 +160,7 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if missing {
 		if !nodeFound || !node.DeletionTimestamp.IsZero() {
+			r.handoffs.Delete(req.Name)
 			return ctrl.Result{}, nil
 		}
 		err := r.createCNINodeForNode(ctx, node)
@@ -180,7 +181,6 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if cniNode.DeletionTimestamp.IsZero() {
-		r.handoffs.Delete(req.Name)
 		if nodeFound && utils.OwnedByReplacedNode(cniNode.OwnerReferences, node) {
 			// Older aws-node versions can publish features just once at startup.
 			takenOver := cniNode.DeepCopy()
@@ -247,23 +247,17 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 		}
 	}
-	// Without a live Node, the checkpoint tells which instance the spec belongs to.
-	instanceID := ""
-	if nodeFound && node.DeletionTimestamp.IsZero() {
-		instanceID = utils.GetNodeInstanceID(node)
-	} else if state := cniNode.Status.NodeNetworkState; state != nil {
-		instanceID = state.InstanceID
-	}
 	hadFinalizer := slices.Contains(cniNode.Finalizers, config.NodeTerminationFinalizer)
+	// A new leader can find the CNINode of an unchanged Node without our finalizer, held by another one. A Node that
+	// registered since must not get the spec then.
+	owned := slices.ContainsFunc(cniNode.OwnerReferences, func(owner metav1.OwnerReference) bool { return owner.UID == node.UID })
+	if nodeFound && (hadFinalizer || owned) {
+		// Saved first, because the response to the patch can be lost. It is a copy, because RemoveFinalizers reads the
+		// object again and can find another one.
+		r.handoffs.Store(req.Name, cniNodeHandoff{nodeUID: node.UID, spec: *cniNode.Spec.DeepCopy()})
+	}
 	if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
 		return ctrl.Result{}, err
-	}
-	if instanceID != "" {
-		saved := &cniNodeHandoff{instanceID: instanceID, spec: cniNode.Spec}
-		r.handoffs.Store(req.Name, saved)
-		time.AfterFunc(handoffExpiry, func() { r.handoffs.CompareAndDelete(req.Name, saved) })
-	} else {
-		r.handoffs.Delete(req.Name)
 	}
 	if nodeFound && hadFinalizer {
 		recreateCNINodeCallCount.Inc()
@@ -303,8 +297,8 @@ func (r *CNINodeReconciler) SetupWithManager(mgr ctrl.Manager, maxNodeConcurrent
 
 func (r *CNINodeReconciler) createCNINodeForNode(ctx context.Context, node *v1.Node) error {
 	var spec v1alpha1.CNINodeSpec
-	if saved, ok := r.handoffs.Load(node.Name); ok && saved.(*cniNodeHandoff).instanceID == utils.GetNodeInstanceID(node) {
-		spec = saved.(*cniNodeHandoff).spec
+	if saved, ok := r.handoffs.Load(node.Name); ok && saved.(cniNodeHandoff).nodeUID == node.UID {
+		spec = saved.(cniNodeHandoff).spec
 	}
 	tags := map[string]string{}
 	maps.Copy(tags, spec.Tags)
