@@ -29,13 +29,14 @@ scripts/test/run-cninode-reuse.sh --allow-instance-replacement
 
 The runner checks the account, the cluster endpoint and CA, the current context, the group and the Security Groups for Pods setting before it changes anything.
 Then it passes `-cninode-allow-instance-replacement` and the group's ARN to the suite.
-All four specs must run and pass.
+All four specs must run and pass, except that the first one is skipped on IPv6.
 The first and the third one need an `aws-node` version that publishes its features periodically, see the known limits.
 
 1. **Same instance.**
    Delete the Node and restart its kubelet, so that it registers again within the 60 second cleanup delay of the old registration.
    A branch ENI created inside that delay must still work after it.
    The spec fails if the controller did not initialize the trunk again before that delay was over.
+   It is skipped on IPv6, where `aws-node` publishes its features again only after 60 to 90 seconds.
 2. **New instance.**
    After the first IP reuse and the cleanup delay, a pod must get a branch ENI on the new instance's trunk.
 3. **CNINode still being deleted.**
@@ -62,6 +63,9 @@ A pod can stay bound to a node name while a new instance takes it.
 The controller removes the old branch ENI from such a pod before it creates the trunk of the new instance, and gives it a new one afterwards.
 If that instance already has a trunk when the controller first initializes it, for example from a launch template or from an earlier controller version, the pod keeps the branch ENI of the old instance and has no network.
 Delete the pod.
+
+On IPv6, new pods can wait up to 90 seconds for a branch ENI after the same instance registers again.
+Running pods keep theirs.
 
 The following limits apply to `aws-node` versions that publish their features only at startup.
 The controller carries the features over to the new CNINode only if the Node exists when the controller releases the old one, and only in the memory of the current leader.

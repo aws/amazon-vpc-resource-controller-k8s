@@ -16,6 +16,7 @@ export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" AWS_PAGER=""
 account=$(aws sts get-caller-identity --query Account --output text)
 [[ $account == "$ACCOUNT_ID" ]] || die "Unexpected AWS account $account"
 cluster=$(aws eks describe-cluster --name "$CLUSTER_NAME" --output json | jq -e '.cluster | select(.status == "ACTIVE")')
+family=$(jq -er '.kubernetesNetworkConfig.ipFamily' <<<"$cluster")
 vpc=$(jq -er '.resourcesVpcConfig.vpcId | select(startswith("vpc-"))' <<<"$cluster")
 
 # Pin the validated context even if the operator changes contexts during the run.
@@ -49,7 +50,7 @@ kubectl -n kube-system get ds aws-node -o json | jq -e '
   die "Enable Security Groups for Pods before running"
 kubectl auth can-i delete cninodes.vpcresources.k8s.aws
 if [[ $gap == true ]]; then
-  [[ $(jq -r '.kubernetesNetworkConfig.ipFamily' <<<"$cluster") == ipv6 ]] || die "Leader gap requires IPv6"
+  [[ $family == ipv6 ]] || die "Leader gap requires IPv6"
   kubectl -n kube-system get lease cp-vpc-resource-controller -o json |
     jq -e '.spec.holderIdentity | length > 0' >/dev/null || die "No active VPC RC leader"
   for kind in validatingadmissionpolicies validatingadmissionpolicybindings; do
@@ -69,10 +70,10 @@ CGO_ENABLED=0 go test -p 2 -count=1 -timeout=50m -v -run '^TestCNINode$' ./test/
   -cninode-asg-name="$CNINODE_ASG_NAME" -cninode-expected-asg-arn="$arn" \
   -cninode-allow-instance-replacement -cninode-ipv6-leader-gap="$gap"
 
-jq -e 'length == 1 and .[0].SuiteSucceeded and (.[0].SuiteConfig.DryRun != true) and
+jq -e --arg family "$family" 'length == 1 and .[0].SuiteSucceeded and (.[0].SuiteConfig.DryRun != true) and
   ([.[0].SpecReports[] | select(.LeafNodeType == "It" and .State == "passed" and .RunTime > 0) | .LeafNodeText] |
     sort == ["keeps the trunk of the new instance inside the old instance\u0027s delete window",
-             "keeps the trunk when the same instance registers again inside the delete window",
+             ("keeps the trunk when the same instance registers again inside the delete window" | select($family == "ipv4")),
              "moves to the new node a CNINode that is still being deleted",
              "preserves features when only the replacement CNINode is deleted"])' "$tmp/report.json" >/dev/null ||
-  die "All four CNINode specs must run and pass"
+  die "All four CNINode specs must run and pass, on IPv6 all but the same-instance one"

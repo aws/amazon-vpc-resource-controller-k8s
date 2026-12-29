@@ -97,6 +97,11 @@ func describeNodeNameReuse() {
 
 	// No instance boots here, so the new registration can overlap the delayed cleanup of the old one.
 	It("keeps the trunk when the same instance registers again inside the delete window", func(ctx SpecContext) {
+		apiService := &v1.Service{}
+		Expect(frameWork.K8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "kubernetes"}, apiService)).To(Succeed())
+		if strings.Contains(apiService.Spec.ClusterIP, ":") {
+			Skip("on IPv6, aws-node can take longer than the delete window to publish the features again")
+		}
 		old, err := frameWork.NodeManager.GetNodeContext(ctx, suiteNode())
 		Expect(err).ToNot(HaveOccurred())
 		restartKubeletAfter(ctx, 10*time.Second)
