@@ -1571,7 +1571,7 @@ func TestInstanceRenamedBeforeDelayedDelete(t *testing.T) {
 }
 
 func TestAllocationRechecksOwnershipAfterPreparation(t *testing.T) {
-	for _, change := range []string{"pod UID", "node instance", "node disappeared"} {
+	for _, change := range []string{"pod UID", "node instance"} {
 		t.Run(change, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			provider, pods, _, kube := getProviderAndMocks(ctrl)
@@ -1579,10 +1579,7 @@ func TestAllocationRechecksOwnershipAfterPreparation(t *testing.T) {
 			old.EXPECT().InstanceID().Return("i-old").AnyTimes()
 			provider.addTrunkToCache(NodeName, nil, old)
 			current := branchEligibleNode(NodeName, "i-old")
-			var nodeErr error
-			kube.EXPECT().GetNode(NodeName).DoAndReturn(func(string) (*v1.Node, error) {
-				return current, nodeErr
-			}).AnyTimes()
+			kube.EXPECT().GetNode(NodeName).DoAndReturn(func(string) (*v1.Node, error) { return current, nil }).AnyTimes()
 			pod := MockPod1.DeepCopy()
 			pods.EXPECT().GetPod(MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
 			old.EXPECT().PrepareForAllocation(gomock.Any()).Do(func(func() ([]v1.Pod, error)) {
@@ -1591,8 +1588,6 @@ func TestAllocationRechecksOwnershipAfterPreparation(t *testing.T) {
 					pod.UID = "replacement"
 				case "node instance":
 					current = branchEligibleNode(NodeName, "i-new")
-				case "node disappeared":
-					nodeErr = apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, NodeName)
 				}
 			})
 			pods.EXPECT().GetPodFromAPIServer(ctx, MockPodNamespace1, MockPodName1).Return(pod, nil)
@@ -1602,6 +1597,30 @@ func TestAllocationRechecksOwnershipAfterPreparation(t *testing.T) {
 			assert.True(t, result.Requeue)
 		})
 	}
+}
+
+// A Node is absent for a moment while it registers again. A pod handled then gets no other event, so it must get its branch
+// ENI from the trunk registered last.
+func TestAllocationWhileTheNodeIsAbsent(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	provider, pods, sgp, kube := getProviderAndMocks(ctrl)
+	replaced, last := mock_trunk.NewMockTrunkENI(ctrl), mock_trunk.NewMockTrunkENI(ctrl)
+	replaced.EXPECT().InstanceID().Return("i-replaced")
+	last.EXPECT().InstanceID().Return("i-last")
+	provider.addTrunkToCache(NodeName, nil, replaced)
+	provider.addTrunkToCache(NodeName, nil, last)
+	kube.EXPECT().GetNode(NodeName).Return(nil, apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, NodeName)).AnyTimes()
+	kube.EXPECT().BroadcastEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	pods.EXPECT().GetPod(MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
+	pods.EXPECT().GetPodFromAPIServer(ctx, MockPodNamespace1, MockPodName1).Return(MockPod1, nil)
+	sgp.EXPECT().GetMatchingSecurityGroupForPods(MockPod1).Return(SecurityGroups, nil)
+	last.EXPECT().PrepareForAllocation(gomock.Any())
+	last.EXPECT().CreateAndAssociateBranchENIs(MockPod1, SecurityGroups, 1).Return(EniDetails, nil)
+	pods.EXPECT().AnnotatePod(MockPodNamespace1, MockPodName1, MockPodUID1, config.ResourceNamePodENI, gomock.Any())
+
+	result, err := provider.CreateAndAnnotateResources(MockPodNamespace1, MockPodName1, 1)
+	assert.NoError(t, err)
+	assert.Empty(t, result)
 }
 
 func TestQueueSweepStopsWhenInstanceRenamedDuringPreparation(t *testing.T) {

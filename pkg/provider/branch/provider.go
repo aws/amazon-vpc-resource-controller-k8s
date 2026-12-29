@@ -671,12 +671,21 @@ func (b *branchENIProvider) getRegisteredTrunk(nodeName, instanceID string) (tru
 	return entry.trunk, true
 }
 
+// getTrunkFromCache returns the trunk of the instance that has the node name. While the Node is absent, for example because
+// it registers again, that is the last instance registered.
 func (b *branchENIProvider) getTrunkFromCache(nodeName string) (trunk.TrunkENI, bool) {
 	current, err := b.apiWrapper.K8sAPI.GetNode(nodeName)
-	if err != nil {
+	if err == nil {
+		return b.getRegisteredTrunk(nodeName, utils.GetNodeInstanceID(current))
+	}
+	b.lock.RLock()
+	defer b.lock.RUnlock()
+
+	trunks := b.trunksByNode[nodeName]
+	if len(trunks) == 0 {
 		return nil, false
 	}
-	return b.getRegisteredTrunk(nodeName, utils.GetNodeInstanceID(current))
+	return trunks[len(trunks)-1], true
 }
 
 // GetPool is not supported for Branch ENI
