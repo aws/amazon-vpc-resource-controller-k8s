@@ -17,7 +17,7 @@ Keep the terminal output, because it lists what to clean up after an interrupted
    Its launch template must also work outside the group, with a subnet and private IP override.
 4. Use Bash, Go, AWS CLI v2, `kubectl`, `jq`, and credentials that last at least 50 minutes.
    They must allow reading STS, EKS and EC2, updating the group, and launching, tagging and terminating instances, including passing the instance role.
-   In Kubernetes they must allow privileged pods in the test namespace and changes to Nodes, CNINodes, SecurityGroupPolicies, pods and namespaces.
+   In Kubernetes they must allow privileged pods in the test namespace and changes to Nodes, CNINodes, SecurityGroupPolicies, pods and namespaces, and reading events.
 
 ## Run
 
@@ -35,7 +35,7 @@ The first and the third one need an `aws-node` version that publishes its featur
 1. **Same instance.**
    Delete the Node and restart its kubelet, so that it registers again within the 60 second cleanup delay of the old registration.
    A branch ENI created inside that delay must still work after it.
-   The spec fails if the registrations did not overlap.
+   The spec fails if the controller did not initialize the trunk again before that delay was over.
 2. **New instance.**
    After the first IP reuse and the cleanup delay, a pod must get a branch ENI on the new instance's trunk.
 3. **CNINode still being deleted.**

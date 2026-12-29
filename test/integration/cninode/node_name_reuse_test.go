@@ -23,6 +23,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/branch"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/test/framework/manifest"
 	nodeWrapper "github.com/aws/amazon-vpc-resource-controller-k8s/test/framework/resource/k8s/node"
 	testUtils "github.com/aws/amazon-vpc-resource-controller-k8s/test/framework/utils"
@@ -94,7 +95,7 @@ func describeNodeNameReuse() {
 		createPodWithBranchENI(ctx, "before-reuse")
 	})
 
-	// No instance boots here, so the new registration always overlaps the delayed cleanup of the old one.
+	// No instance boots here, so the new registration can overlap the delayed cleanup of the old one.
 	It("keeps the trunk when the same instance registers again inside the delete window", func(ctx SpecContext) {
 		old, err := frameWork.NodeManager.GetNodeContext(ctx, suiteNode())
 		Expect(err).ToNot(HaveOccurred())
@@ -103,6 +104,7 @@ func describeNodeNameReuse() {
 		By(fmt.Sprintf("deleting node %s, which its kubelet registers again when it restarts", suiteNodeName))
 		deletedAt := time.Now()
 		Expect(frameWork.K8sClient.Delete(ctx, old, client.Preconditions{UID: &old.UID})).To(Succeed())
+		goneAt := time.Now()
 		var node *v1.Node
 		Eventually(func(g Gomega) {
 			current, err := frameWork.NodeManager.GetNodeContext(ctx, suiteNode())
@@ -115,6 +117,18 @@ func describeNodeNameReuse() {
 		inside := createPodWithBranchENI(ctx, "inside-delete-window")
 		Expect(time.Since(deletedAt)).To(BeNumerically("<", branch.NodeDeleteRequeueRequestDelay),
 			"the registrations did not overlap, so this run proves nothing")
+		// A Node deletion and creation that the controller sees as one change does not initialize the trunk again.
+		Eventually(func(g Gomega) {
+			events := &v1.EventList{}
+			g.Expect(frameWork.K8sClient.List(ctx, events)).To(Succeed())
+			g.Expect(events.Items).To(ContainElement(SatisfyAll(
+				HaveField("Reason", utils.NodeTrunkInitiatedReason),
+				HaveField("InvolvedObject.Name", suiteNodeName),
+				// Event times are cut to the second, so only a later one is after the deletion for certain.
+				HaveField("LastTimestamp.Time", BeTemporally(">", goneAt)),
+				HaveField("LastTimestamp.Time", BeTemporally("<=", deletedAt.Add(branch.NodeDeleteRequeueRequestDelay-time.Second))),
+			)), "the controller did not initialize the new registration before the cleanup of the old one was due")
+		}, testUtils.PollTimeout, testUtils.PollIntervalShort).WithContext(ctx).Should(Succeed())
 
 		By("waiting past the delayed cleanup of the old registration")
 		time.Sleep(branch.NodeDeleteRequeueRequestDelay + 30*time.Second)
