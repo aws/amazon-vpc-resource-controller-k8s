@@ -313,12 +313,16 @@ func waitTillPodENICapacityPresent(ctx context.Context, node *v1.Node) error {
 	)
 }
 
+// nodeTerminationTimeout covers the lifecycle hook of a managed node group, which drains the node before its instance
+// terminates. That took up to 244 seconds.
+const nodeTerminationTimeout = 6 * time.Minute
+
 func waitTillNodeDeleted(ctx context.Context, node *v1.Node) error {
 	By(fmt.Sprintf("waiting for node %s to be deleted", node.Name))
 	return wait.PollUntilContextTimeout(
 		ctx,
 		testUtils.PollIntervalShort,
-		testUtils.ResourceCreationTimeout,
+		nodeTerminationTimeout,
 		true,
 		func(ctx context.Context) (bool, error) {
 			_, err := frameWork.NodeManager.GetNodeContext(ctx, node)
