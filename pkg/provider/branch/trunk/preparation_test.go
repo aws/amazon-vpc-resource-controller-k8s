@@ -23,7 +23,6 @@ import (
 	"time"
 
 	mock_api "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/aws/ec2/api"
-	mock_k8s "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/k8s"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/branch/cooldown"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -114,7 +113,7 @@ func TestFailedPreparationKeepsProvisionalStateAndBacksOff(t *testing.T) {
 			require.ErrorAs(t, prepareTrunk(trunk, nil), &deferred)
 			require.Nil(t, deferred.Err)
 			// No EC2 delete is expected: cleanup waits for a successful check.
-			trunk.DeleteCooledDownENIs()
+			trunk.DeleteCooledDownENIs(time.Now())
 		})
 	}
 }
@@ -190,7 +189,7 @@ func TestPodDeleteDuringPreparationCleansTheRecoveredBranch(t *testing.T) {
 	require.Equal(t, recoveryBranchENIID, trunk.deleteQueue[0].ID)
 	trunk.deleteQueue[0].deletionTimeStamp = time.Time{}
 	helper.EXPECT().DeleteNetworkInterface(aws.String(recoveryBranchENIID)).Return(nil)
-	trunk.DeleteCooledDownENIs()
+	trunk.DeleteCooledDownENIs(time.Now())
 	require.Empty(t, trunk.deleteQueue)
 	require.False(t, trunk.usedVlanIds[17])
 	require.True(t, trunk.usedVlanIds[18])
@@ -201,9 +200,6 @@ func TestPodDeleteDuringPreparationCleansTheRecoveredBranch(t *testing.T) {
 func TestPreparationKeepsCarriedCooldownsAndStartsFreshOnesForOrphans(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		controller := gomock.NewController(t)
-		k8sAPI := mock_k8s.NewMockK8sWrapper(controller)
-		k8sAPI.EXPECT().GetConfigMap(config.VpcCniConfigMapName, config.KubeSystemNamespace).Return(nil, MockError)
-		cooldown.InitCoolDownPeriod(k8sAPI, zap.New())
 		period := cooldown.DefaultCoolDownPeriod
 		branchID := func(vlanID int) string { return fmt.Sprintf("eni-%017d", vlanID) }
 		carriedVLANs := []int{20, 22}
@@ -236,19 +232,19 @@ func TestPreparationKeepsCarriedCooldownsAndStartsFreshOnesForOrphans(t *testing
 		require.NoError(t, prepareTrunk(trunk, nil))
 
 		expectDelete(20, true)
-		trunk.DeleteCooledDownENIs()
+		trunk.DeleteCooledDownENIs(time.Now().Add(-period))
 		require.Len(t, trunk.deleteQueue, len(branches)-1, "preparation re-dated a cooled ENI or queued it behind an orphan")
 
 		time.Sleep(period / 2)
 		expectDelete(22, true)
-		trunk.DeleteCooledDownENIs()
+		trunk.DeleteCooledDownENIs(time.Now().Add(-period))
 		require.Len(t, trunk.deleteQueue, len(branches)-2, "preparation reset the rest of a carried cooldown")
 
 		time.Sleep(period/2 + time.Second)
 		for _, vlanID := range []int{19, 21, 23, 24} {
 			expectDelete(vlanID, false)
 		}
-		trunk.DeleteCooledDownENIs()
+		trunk.DeleteCooledDownENIs(time.Now().Add(-period))
 		require.Empty(t, trunk.deleteQueue)
 	})
 }

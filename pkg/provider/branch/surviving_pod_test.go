@@ -35,9 +35,11 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -92,7 +94,12 @@ func newSurvivor(t *testing.T) *survivor {
 	s.podEvent()
 
 	k8sAPI := mock_k8s.NewMockK8sWrapper(ctrl)
-	k8sAPI.EXPECT().GetNode(NodeName).DoAndReturn(func(string) (*v1.Node, error) { return s.current, nil }).AnyTimes()
+	k8sAPI.EXPECT().GetNode(NodeName).DoAndReturn(func(string) (*v1.Node, error) {
+		if s.current == nil {
+			return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, NodeName)
+		}
+		return s.current, nil
+	}).AnyTimes()
 	k8sAPI.EXPECT().BroadcastEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	k8sAPI.EXPECT().PatchCNINodeCheckpoint(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	k8sAPI.EXPECT().ClearCNINodeCheckpoint(gomock.Any(), gomock.Any()).AnyTimes()
@@ -102,7 +109,10 @@ func newSurvivor(t *testing.T) *survivor {
 		Do(func(job, _ interface{}) { s.delayed = append(s.delayed, job) }).AnyTimes()
 	sgp := mock_utils.NewMockSecurityGroupForPodsAPI(ctrl)
 	sgp.EXPECT().GetMatchingSecurityGroupForPods(gomock.Any()).Return(SecurityGroups, nil).AnyTimes()
-	s.ec2API.EXPECT().GetSubnet(gomock.Any()).Return(&ec2types.Subnet{CidrBlock: aws.String("10.0.0.0/24")}, nil).AnyTimes()
+	s.ec2API.EXPECT().GetSubnet(gomock.Not(gomock.Eq(aws.String("subnet-b")))).
+		Return(&ec2types.Subnet{CidrBlock: aws.String("10.0.0.0/24")}, nil).AnyTimes()
+	s.ec2API.EXPECT().GetSubnet(aws.String("subnet-b")).
+		Return(&ec2types.Subnet{CidrBlock: aws.String("10.0.1.0/24")}, nil).AnyTimes()
 	s.ec2API.EXPECT().GetBranchNetworkInterface(aws.String("trunk-old")).
 		Return([]*ec2types.NetworkInterface{{NetworkInterfaceId: aws.String(oldBranchENI)}}, nil).AnyTimes()
 	s.provider = &branchENIProvider{

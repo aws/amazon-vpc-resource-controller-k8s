@@ -14,7 +14,6 @@
 package ip
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -34,9 +33,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/worker"
 
 	"github.com/go-logr/logr"
-	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 )
@@ -110,7 +107,7 @@ func (p *ipv4Provider) InitResource(instance ec2.EC2Instance) error {
 		presentIPSet[ip] = struct{}{}
 	}
 
-	pods, err := RunningPodsOnNode(p.apiWrapper.PodAPI, nodeName)
+	pods, err := pod.RunningPodsOnNode(p.apiWrapper.PodAPI, nodeName, config.ResourceNameIPAddress)
 	if err != nil {
 		return err
 	}
@@ -377,35 +374,6 @@ func (p *ipv4Provider) updatePoolAndReconcileIfRequired(resourcePool pool.Pool, 
 			p.SubmitAsyncJob(job)
 		}
 	}
-}
-
-// RunningPodsOnNode returns the running pods on the node with their address annotation. The informer can still miss an
-// address that an earlier registration of the instance wrote, so a pod without the one it requests is read again.
-func RunningPodsOnNode(podAPI pod.PodClientAPIWrapper, nodeName string) ([]v1.Pod, error) {
-	pods, err := podAPI.GetRunningPodsOnNode(nodeName)
-	if err != nil {
-		return nil, err
-	}
-	for i := range pods {
-		_, annotated := pods[i].Annotations[config.ResourceNameIPAddress]
-		if annotated || !lo.ContainsBy(pods[i].Spec.Containers, func(container v1.Container) bool {
-			_, requested := container.Resources.Requests[config.ResourceNameIPAddress]
-			return requested
-		}) {
-			continue
-		}
-		live, err := podAPI.GetPodFromAPIServer(context.Background(), pods[i].Namespace, pods[i].Name)
-		if apierrors.IsNotFound(err) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if live.UID == pods[i].UID {
-			pods[i].Annotations = live.Annotations
-		}
-	}
-	return pods, nil
 }
 
 // putInstanceProviderAndPool stores the node's instance provider and pool to the cache

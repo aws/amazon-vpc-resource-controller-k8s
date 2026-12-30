@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -230,4 +231,33 @@ func (p *podClientAPIWrapper) GetPodFromAPIServer(ctx context.Context, namespace
 	}
 
 	return pod, err
+}
+
+// RunningPodsOnNode returns the running pods on the node with their annotation for the resource. The informer can still
+// miss one that was written just before, so a pod without the one it requests is read again.
+func RunningPodsOnNode(podAPI PodClientAPIWrapper, nodeName string, resourceName string) ([]v1.Pod, error) {
+	pods, err := podAPI.GetRunningPodsOnNode(nodeName)
+	if err != nil {
+		return nil, err
+	}
+	for i := range pods {
+		_, annotated := pods[i].Annotations[resourceName]
+		if annotated || !lo.ContainsBy(pods[i].Spec.Containers, func(container v1.Container) bool {
+			_, requested := container.Resources.Requests[v1.ResourceName(resourceName)]
+			return requested
+		}) {
+			continue
+		}
+		live, err := podAPI.GetPodFromAPIServer(context.Background(), pods[i].Namespace, pods[i].Name)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if live.UID == pods[i].UID {
+			pods[i].Annotations = live.Annotations
+		}
+	}
+	return pods, nil
 }

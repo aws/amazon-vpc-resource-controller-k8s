@@ -19,6 +19,7 @@ package mock_trunk
 
 import (
 	reflect "reflect"
+	time "time"
 
 	ec2 "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2"
 	trunk "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/branch/trunk"
@@ -65,15 +66,29 @@ func (mr *MockTrunkENIMockRecorder) CreateAndAssociateBranchENIs(arg0, arg1, arg
 }
 
 // DeleteCooledDownENIs mocks base method.
-func (m *MockTrunkENI) DeleteCooledDownENIs() {
+func (m *MockTrunkENI) DeleteCooledDownENIs(arg0 time.Time) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "DeleteCooledDownENIs")
+	m.ctrl.Call(m, "DeleteCooledDownENIs", arg0)
 }
 
 // DeleteCooledDownENIs indicates an expected call of DeleteCooledDownENIs.
-func (mr *MockTrunkENIMockRecorder) DeleteCooledDownENIs() *gomock.Call {
+func (mr *MockTrunkENIMockRecorder) DeleteCooledDownENIs(arg0 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteCooledDownENIs", reflect.TypeOf((*MockTrunkENI)(nil).DeleteCooledDownENIs))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteCooledDownENIs", reflect.TypeOf((*MockTrunkENI)(nil).DeleteCooledDownENIs), arg0)
+}
+
+// HasCooledDownENIs mocks base method.
+func (m *MockTrunkENI) HasCooledDownENIs(arg0 time.Time) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HasCooledDownENIs", arg0)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// HasCooledDownENIs indicates an expected call of HasCooledDownENIs.
+func (mr *MockTrunkENIMockRecorder) HasCooledDownENIs(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasCooledDownENIs", reflect.TypeOf((*MockTrunkENI)(nil).HasCooledDownENIs), arg0)
 }
 
 // HasPendingDeletions mocks base method.
@@ -132,6 +147,18 @@ func (mr *MockTrunkENIMockRecorder) Introspect() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Introspect", reflect.TypeOf((*MockTrunkENI)(nil).Introspect))
 }
 
+// KeepBranchENIsOf mocks base method.
+func (m *MockTrunkENI) KeepBranchENIsOf(arg0 []v1.Pod, arg1 time.Time) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "KeepBranchENIsOf", arg0, arg1)
+}
+
+// KeepBranchENIsOf indicates an expected call of KeepBranchENIsOf.
+func (mr *MockTrunkENIMockRecorder) KeepBranchENIsOf(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "KeepBranchENIsOf", reflect.TypeOf((*MockTrunkENI)(nil).KeepBranchENIsOf), arg0, arg1)
+}
+
 // NeedsPreparation mocks base method.
 func (m *MockTrunkENI) NeedsPreparation() bool {
 	m.ctrl.T.Helper()
@@ -185,6 +212,21 @@ func (m *MockTrunkENI) PushENIsToFrontOfDeleteQueue(arg0 *v1.Pod, arg1 []*trunk.
 func (mr *MockTrunkENIMockRecorder) PushENIsToFrontOfDeleteQueue(arg0, arg1 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PushENIsToFrontOfDeleteQueue", reflect.TypeOf((*MockTrunkENI)(nil).PushENIsToFrontOfDeleteQueue), arg0, arg1)
+}
+
+// Reassign mocks base method.
+func (m *MockTrunkENI) Reassign(arg0 ec2.EC2Instance) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Reassign", arg0)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Reassign indicates an expected call of Reassign.
+func (mr *MockTrunkENIMockRecorder) Reassign(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Reassign", reflect.TypeOf((*MockTrunkENI)(nil).Reassign), arg0)
 }
 
 // Reconcile mocks base method.

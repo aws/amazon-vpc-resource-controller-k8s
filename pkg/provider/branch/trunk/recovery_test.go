@@ -461,7 +461,7 @@ func TestDeleteCooledDownENIsWaitsForPreparationAndDropsFabricatedOwnership(t *t
 		branchENI.deletionTimeStamp = time.Time{}
 	}
 
-	trunk.DeleteCooledDownENIs()
+	trunk.DeleteCooledDownENIs(time.Now())
 
 	if assert.Len(t, trunk.deleteQueue, 2) {
 		assert.Equal(t, recoveryBranchENIID, trunk.deleteQueue[0].ID)
@@ -487,7 +487,7 @@ func TestDeleteCooledDownENIsWaitsForPreparationAndDropsFabricatedOwnership(t *t
 	helper.EXPECT().DisassociateTrunkInterface(aws.String("association-" + recoveryBranchENIID)).Return(nil)
 	helper.EXPECT().DeleteNetworkInterface(aws.String(recoveryBranchENIID)).Return(nil)
 
-	trunk.DeleteCooledDownENIs()
+	trunk.DeleteCooledDownENIs(time.Now())
 
 	assert.Empty(t, trunk.deleteQueue)
 	assert.False(t, trunk.usedVlanIds[17])
@@ -513,7 +513,7 @@ func TestPreparedDeleteDoesNotHoldPrepareMutexAcrossEC2(t *testing.T) {
 
 	deleteDone := make(chan struct{})
 	go func() {
-		trunk.DeleteCooledDownENIs()
+		trunk.DeleteCooledDownENIs(time.Now())
 		close(deleteDone)
 	}()
 	<-deleteStarted
@@ -626,6 +626,52 @@ func TestColdFallbackReportsConfigDriftOnce(t *testing.T) {
 	assert.Equal(t, float64(1), subnetAfter-subnetBefore)
 }
 
+func TestKeepBranchENIsOf(t *testing.T) {
+	const eniID, vlan = "eni-branch", 7
+	running := v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "uid", Annotations: map[string]string{
+		config.ResourceNamePodENI: `[{"eniId":"eni-branch","vlanId":7,"associationID":"association"}]`,
+	}}}
+	withoutVLAN := *running.DeepCopy()
+	withoutVLAN.Annotations[config.ResourceNamePodENI] = `[{"eniId":"eni-branch","vlanId":0,"associationID":"association"}]`
+	held := &ENIDetails{ID: eniID, VlanID: vlan, AssociationID: "held"}
+	for name, tc := range map[string]struct {
+		pods       []v1.Pod
+		held       []*ENIDetails
+		queuedVLAN int
+		queuedAt   time.Time
+		want       []*ENIDetails
+	}{
+		"orphan in the queue":            {pods: []v1.Pod{running}, want: []*ENIDetails{{ID: eniID, VlanID: vlan, AssociationID: "association"}}},
+		"no usable VLAN in the pod":      {pods: []v1.Pod{withoutVLAN}, queuedVLAN: vlan, want: []*ENIDetails{{ID: eniID, VlanID: vlan, AssociationID: "association"}}},
+		"the pod's entry already has it": {pods: []v1.Pod{running}, held: []*ENIDetails{held}, queuedVLAN: vlan, want: []*ENIDetails{held}},
+		"no pod uses it":                 {queuedVLAN: vlan},
+		"queued after the cutoff":        {pods: []v1.Pod{running}, queuedVLAN: vlan, queuedAt: time.Now().Add(time.Hour)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			unused := &ENIDetails{ID: "eni-unused", VlanID: 8}
+			queued := &ENIDetails{ID: eniID, VlanID: tc.queuedVLAN, deletionTimeStamp: tc.queuedAt}
+			trunk := &trunkENI{
+				log: zap.New(), uidToBranchENIMap: map[string][]*ENIDetails{},
+				usedVlanIds: make([]bool, MaxAllocatableVlanIds), deleteQueue: []*ENIDetails{queued, unused},
+			}
+			if tc.held != nil {
+				trunk.uidToBranchENIMap["uid"] = tc.held
+			}
+			trunk.usedVlanIds[tc.queuedVLAN] = true
+
+			trunk.KeepBranchENIsOf(tc.pods, time.Now())
+
+			assert.Equal(t, tc.want, trunk.uidToBranchENIMap["uid"])
+			if tc.want == nil {
+				assert.Equal(t, []*ENIDetails{queued, unused}, trunk.deleteQueue)
+				return
+			}
+			assert.Equal(t, []*ENIDetails{unused}, trunk.deleteQueue)
+			assert.True(t, trunk.usedVlanIds[vlan], "another branch ENI could get the VLAN")
+		})
+	}
+}
+
 func TestColdInitTrunkReportsConfigDrift(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -664,7 +710,7 @@ func TestDeletingAnOrphanKeepsTheOwnersVlanReserved(t *testing.T) {
 	require.Len(t, trunk.deleteQueue, 1)
 	trunk.deleteQueue[0].deletionTimeStamp = time.Time{}
 	helper.EXPECT().DeleteNetworkInterface(aws.String(recoveryOrphanENIID)).Return(nil)
-	trunk.DeleteCooledDownENIs()
+	trunk.DeleteCooledDownENIs(time.Now())
 
 	require.Empty(t, trunk.deleteQueue)
 	require.True(t, trunk.usedVlanIds[VlanId1], "deleting the orphan freed a VLAN its owner still uses")
@@ -683,7 +729,7 @@ func TestDeletingAnOrphanKeepsTheOwnersVlanReserved(t *testing.T) {
 	require.Len(t, trunk.deleteQueue, 1)
 	trunk.deleteQueue[0].deletionTimeStamp = time.Time{}
 	helper.EXPECT().DeleteNetworkInterface(aws.String(recoveryBranchENIID)).Return(nil)
-	trunk.DeleteCooledDownENIs()
+	trunk.DeleteCooledDownENIs(time.Now())
 
 	require.False(t, trunk.usedVlanIds[VlanId1])
 	require.Equal(t, freedUnusedBefore, writeTrunkMetric(t, freedUnused))

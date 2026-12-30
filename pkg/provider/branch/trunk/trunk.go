@@ -30,7 +30,6 @@ import (
 	ec2Errors "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/errors"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/vpc"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
-	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/branch/cooldown"
 	"github.com/samber/lo"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -105,12 +104,21 @@ type TrunkENI interface {
 	// PrepareForAllocation verifies restored branch state; it returns the instance only after cold init, and every error is a *PreparationDeferred.
 	PrepareForAllocation(listRunningPods func() ([]v1.Pod, error)) (ec2.EC2Instance, error)
 	NeedsPreparation() bool
+	// Reassign continues the trunk for a new registration of its instance. It returns false if the trunk is not attached
+	// to the instance.
+	Reassign(instance ec2.EC2Instance) (bool, error)
+	// KeepBranchENIsOf takes the branch interfaces that the pods use out of the delete queue, if they were queued before
+	// the cutoff
+	KeepBranchENIsOf(pods []v1.Pod, cutoff time.Time)
 	// PushBranchENIsToCoolDownQueue pushes the pod's branch interfaces to the cool down queue, or defers while the trunk is prepared
 	PushBranchENIsToCoolDownQueue(UID string) (deferred bool)
 	// HasPendingDeletions reports whether any branch interface waits in the delete queue
 	HasPendingDeletions() bool
-	// DeleteCooledDownENIs deletes the interfaces that have been sitting in the queue for cool down period
-	DeleteCooledDownENIs()
+	// HasCooledDownENIs reports whether any interface was queued before the cutoff
+	HasCooledDownENIs(cutoff time.Time) bool
+	// DeleteCooledDownENIs deletes the interfaces that were queued before the cutoff. Those of failed creates have no
+	// queue time, so every cutoff includes them.
+	DeleteCooledDownENIs(cutoff time.Time)
 	// Reconcile compares the cache state with the list of pods to identify events that were missed and clean up the dangling interfaces
 	Reconcile(pods []v1.Pod) bool
 	// PushENIsToFrontOfDeleteQueue pushes the eni network interfaces to the front of the delete queue
@@ -141,7 +149,8 @@ type trunkENI struct {
 	ec2ApiHelper api.EC2APIHelper
 	// trunkENIId is the interface id of the trunk network interface
 	trunkENIId string
-	// instance is the pointer to the instance details
+	// instance is the instance as of its last registration. Reassign writes it with both prepareMu and lock held, so
+	// either of them is enough to read it.
 	instance ec2.EC2Instance
 	// usedVlanIds is the list of boolean value representing the used vlan ids
 	usedVlanIds []bool
@@ -155,9 +164,9 @@ type trunkENI struct {
 
 // getConnectionTrackingSpec builds a ConnectionTrackingSpecificationRequest from the
 // primary ENI's cached settings. Returns nil if no settings are configured.
-func (t *trunkENI) getConnectionTrackingSpec() *ec2types.ConnectionTrackingSpecificationRequest {
-	instanceId := t.instance.InstanceID()
-	tcpEstablishedTimeout, udpStreamTimeout, udpTimeout := t.instance.GetConnectionTrackingSpec()
+func (t *trunkENI) getConnectionTrackingSpec(instance ec2.EC2Instance) *ec2types.ConnectionTrackingSpecificationRequest {
+	instanceId := instance.InstanceID()
+	tcpEstablishedTimeout, udpStreamTimeout, udpTimeout := instance.GetConnectionTrackingSpec()
 
 	if tcpEstablishedTimeout != nil || udpStreamTimeout != nil || udpTimeout != nil {
 		t.log.Info("using connection tracking settings from primary ENI",
@@ -537,11 +546,85 @@ func (t *trunkENI) commitBranchState(trunkENIID string, state *recoveredBranchSt
 	t.usedVlanIds = state.usedVlanIDs
 }
 
+// Reassign keeps the branch interfaces, VLANs and delete queue. Create jobs of the earlier registration can still run, and
+// only this object knows their interfaces.
+func (t *trunkENI) Reassign(instance ec2.EC2Instance) (bool, error) {
+	t.prepareMu.Lock()
+	defer t.prepareMu.Unlock()
+
+	// A checkpoint has no security groups, and a prepared trunk does not load them later.
+	if t.prepared.Load() && instance.RestoredTrunkENIID() != "" {
+		if err := instance.LoadDetails(t.ec2ApiHelper); err != nil {
+			return false, err
+		}
+	}
+	// The preparation validates a trunk that comes from a checkpoint.
+	if instance.RestoredTrunkENIID() == "" {
+		interfaces := instance.TakeNetworkInterfaces()
+		// A running instance has a primary interface, so an empty answer does not show that the trunk is gone.
+		if len(interfaces) == 0 {
+			return false, fmt.Errorf("received no network interfaces of instance %s from EC2", instance.InstanceID())
+		}
+		if !lo.ContainsBy(interfaces, func(nwInterface ec2types.InstanceNetworkInterface) bool {
+			// EC2 can report a new trunk as attaching for a while after it was attached.
+			return aws.ToString(nwInterface.NetworkInterfaceId) == t.TrunkENIID() && nwInterface.Attachment != nil &&
+				(nwInterface.Attachment.Status == ec2types.AttachmentStatusAttached ||
+					nwInterface.Attachment.Status == ec2types.AttachmentStatusAttaching)
+		}) {
+			return false, nil
+		}
+	}
+	// A trunk that is not prepared yet reads everything through the new instance when it is.
+	t.instanceTerminated = false
+	t.nextPreparationAttempt = time.Time{}
+
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	t.instance = instance
+	return true, nil
+}
+
+func (t *trunkENI) KeepBranchENIsOf(pods []v1.Pod, cutoff time.Time) {
+	type use struct {
+		uid string
+		eni *ENIDetails
+	}
+	uses := make(map[string]use)
+	for i := range pods {
+		for _, eni := range t.decodeBranchInterfacesUsedByPod(&pods[i]) {
+			uses[eni.ID] = use{string(pods[i].UID), eni}
+		}
+	}
+
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	t.deleteQueue = slices.DeleteFunc(t.deleteQueue, func(queued *ENIDetails) bool {
+		used, found := uses[queued.ID]
+		if !found || queued.deletionTimeStamp.After(cutoff) {
+			return false
+		}
+		t.log.Info("keeping a queued branch interface that a pod uses", "eni", queued.ID, "uid", used.uid)
+		held := t.uidToBranchENIMap[used.uid]
+		if lo.ContainsBy(held, func(eni *ENIDetails) bool { return eni.ID == queued.ID }) {
+			return true
+		}
+		// The annotation has the association ID, which an orphan found in EC2 lacks. Only its VLAN can be unusable.
+		if used.eni.VlanID == 0 {
+			used.eni.VlanID = queued.VlanID
+		}
+		t.usedVlanIds[used.eni.VlanID] = true
+		t.uidToBranchENIMap[used.uid] = append(held, used.eni)
+		return true
+	})
+}
+
 func (t *trunkENI) NeedsPreparation() bool {
 	return !t.prepared.Load()
 }
 
 func (t *trunkENI) InstanceID() string {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
 	return t.instance.InstanceID()
 }
 
@@ -660,6 +743,10 @@ func (t *trunkENI) Reconcile(pods []v1.Pod) bool {
 // network interface. It returns a Json convertible structure which has all the required details of the branch ENI
 func (t *trunkENI) CreateAndAssociateBranchENIs(pod *v1.Pod, securityGroups []string, eniCount int) ([]*ENIDetails, error) {
 	log := t.log.WithValues("request", "create", "pod namespace", pod.Namespace, "pod name", pod.Name)
+	// All details come from one registration, even if the instance registers again meanwhile.
+	t.lock.RLock()
+	instance := t.instance
+	t.lock.RUnlock()
 
 	branchENI, isPresent := t.getBranchFromCache(string(pod.UID))
 	if isPresent {
@@ -673,10 +760,10 @@ func (t *trunkENI) CreateAndAssociateBranchENIs(pod *v1.Pod, securityGroups []st
 
 	// If the security group is empty use the instance security group
 	if securityGroups == nil || len(securityGroups) == 0 {
-		securityGroups = t.instance.CurrentInstanceSecurityGroups()
+		securityGroups = instance.CurrentInstanceSecurityGroups()
 	}
 
-	connectionTrackingSpec := t.getConnectionTrackingSpec()
+	connectionTrackingSpec := t.getConnectionTrackingSpec(instance)
 
 	var newENIs []*ENIDetails
 	var err error
@@ -707,7 +794,7 @@ func (t *trunkENI) CreateAndAssociateBranchENIs(pod *v1.Pod, securityGroups []st
 		tags = append(tags, t.nodeIDTag...)
 		// Create Branch ENI
 		nwInterface, err = t.ec2ApiHelper.CreateNetworkInterface(&BranchEniDescription,
-			aws.String(t.instance.SubnetID()), securityGroups, tags, nil, nil, connectionTrackingSpec)
+			aws.String(instance.SubnetID()), securityGroups, tags, nil, nil, connectionTrackingSpec)
 		if err != nil {
 			err = fmt.Errorf("creating network interface, %w", err)
 			t.freeVlanId(vlanID)
@@ -727,8 +814,8 @@ func (t *trunkENI) CreateAndAssociateBranchENIs(pod *v1.Pod, securityGroups []st
 		}
 		newENI := &ENIDetails{
 			ID: *nwInterface.NetworkInterfaceId, MACAdd: *nwInterface.MacAddress,
-			IPV4Addr: v4Addr, IPV6Addr: v6Addr, SubnetCIDR: t.instance.SubnetCidrBlock(),
-			SubnetV6CIDR: t.instance.SubnetV6CidrBlock(), VlanID: vlanID,
+			IPV4Addr: v4Addr, IPV6Addr: v6Addr, SubnetCIDR: instance.SubnetCidrBlock(),
+			SubnetV6CIDR: instance.SubnetV6CidrBlock(), VlanID: vlanID,
 		}
 		newENIs = append(newENIs, newENI)
 
@@ -796,33 +883,32 @@ func (t *trunkENI) HasPendingDeletions() bool {
 	return len(t.deleteQueue) > 0
 }
 
-func (t *trunkENI) DeleteCooledDownENIs() {
+func (t *trunkENI) HasCooledDownENIs(cutoff time.Time) bool {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+	return lo.ContainsBy(t.deleteQueue, func(eni *ENIDetails) bool { return !eni.deletionTimeStamp.After(cutoff) })
+}
+
+func (t *trunkENI) DeleteCooledDownENIs(cutoff time.Time) {
 	if !t.prepared.Load() {
 		// Preparation replaces provisional ownership with EC2-verified branches before deletion.
 		return
 	}
-	for eni, hasENI := t.popENIFromDeleteQueue(); hasENI; eni, hasENI = t.popENIFromDeleteQueue() {
-		if eni.deletionTimeStamp.IsZero() ||
-			time.Now().After(eni.deletionTimeStamp.Add(cooldown.GetCoolDown().GetCoolDownPeriod())) {
-			err := t.deleteENI(eni)
-			if err != nil {
-				eni.deleteRetryCount++
-				if eni.deleteRetryCount >= MaxDeleteRetries {
-					t.log.Error(err, "forgetting eni as max retries exceeded", "eni", eni)
-					// TODO: free vlan id?
-					continue
-				}
-				t.log.Error(err, "failed to delete eni, will retry", "eni", eni)
-				t.PushENIsToFrontOfDeleteQueue(nil, []*ENIDetails{eni})
+	for eni, hasENI := t.popCooledDownENI(cutoff); hasENI; eni, hasENI = t.popCooledDownENI(cutoff) {
+		err := t.deleteENI(eni)
+		if err != nil {
+			eni.deleteRetryCount++
+			if eni.deleteRetryCount >= MaxDeleteRetries {
+				t.log.Error(err, "forgetting eni as max retries exceeded", "eni", eni)
+				// TODO: free vlan id?
 				continue
 			}
-			t.log.V(1).Info("deleted eni successfully", "eni", eni, "deletion time", time.Now(),
-				"pushed to queue time", eni.deletionTimeStamp)
-		} else {
-			// Since the current item is not cooled down so the items added after it would not be cooled down either
+			t.log.Error(err, "failed to delete eni, will retry", "eni", eni)
 			t.PushENIsToFrontOfDeleteQueue(nil, []*ENIDetails{eni})
-			return
+			continue
 		}
+		t.log.V(1).Info("deleted eni successfully", "eni", eni, "deletion time", time.Now(),
+			"pushed to queue time", eni.deletionTimeStamp)
 	}
 }
 
@@ -881,12 +967,13 @@ func (t *trunkENI) PushENIsToFrontOfDeleteQueue(pod *v1.Pod, eniList []*ENIDetai
 	t.deleteQueue = append(eniList, t.deleteQueue...)
 }
 
-// popENIFromDeleteQueue pops an ENI from delete queue, if the queue is empty then the false is returned
-func (t *trunkENI) popENIFromDeleteQueue() (eni *ENIDetails, hasENI bool) {
+// popCooledDownENI pops an ENI from the delete queue. It returns false if the first one was queued after the cutoff,
+// because the ones behind it were queued even later.
+func (t *trunkENI) popCooledDownENI(cutoff time.Time) (eni *ENIDetails, hasENI bool) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
-	if len(t.deleteQueue) > 0 {
+	if len(t.deleteQueue) > 0 && !t.deleteQueue[0].deletionTimeStamp.After(cutoff) {
 		eni = t.deleteQueue[0]
 		hasENI = true
 		t.deleteQueue = t.deleteQueue[1:]
@@ -963,10 +1050,10 @@ func (t *trunkENI) getVlanIdFromTag(tags []ec2types.Tag) (int, error) {
 }
 
 func (t *trunkENI) canCreateMore() bool {
-	branchLimit := vpc.Limits[t.instance.Type()].BranchInterface
-
 	t.lock.RLock()
 	defer t.lock.RUnlock()
+
+	branchLimit := vpc.Limits[t.instance.Type()].BranchInterface
 
 	var usedBranches int
 	for _, branches := range t.uidToBranchENIMap {
@@ -987,10 +1074,10 @@ func (t *trunkENI) TrunkENIID() string {
 }
 
 func (t *trunkENI) Introspect() IntrospectResponse {
-	instanceID := t.instance.InstanceID()
-
 	t.lock.RLock()
 	defer t.lock.RUnlock()
+
+	instanceID := t.instance.InstanceID()
 
 	response := IntrospectResponse{
 		TrunkENIID:     t.trunkENIId,

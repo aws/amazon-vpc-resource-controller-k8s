@@ -26,6 +26,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/condition"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	rcHealthz "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/healthz"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s/pod"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/pool"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/ip"
@@ -107,7 +108,7 @@ func (p *ipv4PrefixProvider) InitResource(instance ec2.EC2Instance) error {
 		presentSecondaryIPSet[ip] = struct{}{}
 	}
 
-	pods, err := ip.RunningPodsOnNode(p.apiWrapper.PodAPI, nodeName)
+	pods, err := pod.RunningPodsOnNode(p.apiWrapper.PodAPI, nodeName, config.ResourceNameIPAddress)
 	if err != nil {
 		return err
 	}

@@ -32,6 +32,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/condition"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	rcHealthz "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/healthz"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s/pod"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/pool"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/branch/cooldown"
@@ -191,6 +192,20 @@ func (b *branchENIProvider) InitResource(instance ec2.EC2Instance) error {
 	if instanceID == "" {
 		return fmt.Errorf("initializing trunk for %s: %w", nodeName, ErrMissingInstanceID)
 	}
+	// An attached trunk keeps its object when the instance registers again, because create jobs can still use it.
+	b.lock.RLock()
+	earlier, registered := b.trunksByInstance[instanceID]
+	b.lock.RUnlock()
+	if registered {
+		reassigned, err := earlier.trunk.Reassign(instance)
+		if err != nil {
+			return fmt.Errorf("continuing the trunk of %s: %w", nodeName, err)
+		}
+		if reassigned {
+			b.publishTrunk(nodeName, instance, earlier.trunk)
+			return nil
+		}
+	}
 	trunkENI := trunk.NewTrunkENI(log, instance, b.apiWrapper.EC2API)
 
 	// Initialize the Trunk ENI
@@ -231,13 +246,17 @@ func (b *branchENIProvider) InitResource(instance ec2.EC2Instance) error {
 		return fmt.Errorf("initializing trunk, %w", err)
 	}
 	branchProviderOperationLatency.WithLabelValues(operationInitTrunk, "1").Observe(timeSinceSeconds(start))
+	b.publishTrunk(nodeName, instance, trunkENI)
+	return nil
+}
+
+func (b *branchENIProvider) publishTrunk(nodeName string, instance ec2.EC2Instance, trunkENI trunk.TrunkENI) {
 	b.addTrunkToCache(nodeName, instance, trunkENI)
 	// A failed write only disables fast restore on the next controller restart.
 	b.persistCNINodeCheckpoint(nodeName, instance, trunkENI)
-	b.SubmitAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(nodeName, instanceID))
+	b.SubmitAsyncJob(worker.NewOnDemandProcessDeleteQueueJob(nodeName, instance.InstanceID()))
 	b.log.Info("initialized the resource provider successfully")
 	utils.SendNodeEventWithNodeName(b.apiWrapper.K8sAPI, nodeName, utils.NodeTrunkInitiatedReason, "The node has trunk interface initialized successfully", v1.EventTypeNormal, b.log)
-	return nil
 }
 
 // removeBranchENIAnnotations makes the pods get a new branch ENI with their next pod event
@@ -310,7 +329,7 @@ func (b *branchENIProvider) DeInitResource(instance ec2.EC2Instance) error {
 	}
 	b.log.Info("will clean up resources later to allow pods to be evicted first",
 		"node name", nodeName, "cleanup after", NodeDeleteRequeueRequestDelay)
-	b.workerPool.SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(nodeName, instance.InstanceID(), entry.trunk),
+	b.workerPool.SubmitJobAfter(worker.NewOnDemandDeleteNodeJob(nodeName, instance.InstanceID(), instance),
 		NodeDeleteRequeueRequestDelay)
 	return nil
 }
@@ -340,7 +359,7 @@ func (b *branchENIProvider) ProcessAsyncJob(job interface{}) (ctrl.Result, error
 		}
 		return b.ProcessDeleteQueue(onDemandJob.NodeName, onDemandJob.InstanceID)
 	case worker.OperationDeleteNode:
-		expected, _ := onDemandJob.Trunk.(trunk.TrunkENI)
+		expected, _ := onDemandJob.Registration.(ec2.EC2Instance)
 		return b.DeleteNode(onDemandJob.NodeName, onDemandJob.InstanceID, expected)
 	case worker.OperationClearCheckpoint:
 		return b.clearCheckpoint(onDemandJob.NodeName, onDemandJob.InstanceID)
@@ -349,7 +368,7 @@ func (b *branchENIProvider) ProcessAsyncJob(job interface{}) (ctrl.Result, error
 	return ctrl.Result{}, fmt.Errorf("unsupported operation type")
 }
 
-func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string, expected trunk.TrunkENI) (ctrl.Result, error) {
+func (b *branchENIProvider) DeleteNode(nodeName string, instanceID string, expected ec2.EC2Instance) (ctrl.Result, error) {
 	if instanceID == "" {
 		return ctrl.Result{}, ErrMissingInstanceID
 	}
@@ -457,7 +476,19 @@ func (b *branchENIProvider) ProcessDeleteQueue(nodeName, instanceID string) (ctr
 		}
 		return result, nil
 	}
-	trunkENI.DeleteCooledDownENIs()
+	// Entries queued later are not part of this sweep, because the pods read below do not cover them.
+	cutoff := time.Now().Add(-cooldown.GetCoolDown().GetCoolDownPeriod())
+	if trunkENI.HasCooledDownENIs(cutoff) {
+		// The queue can name the ENI of a running pod: a pod event while the Node is absent counts as a deletion, and an
+		// annotation can be written although the controller got an error.
+		pods, err := pod.RunningPodsOnNode(b.apiWrapper.PodAPI, nodeName, config.ResourceNamePodENI)
+		if err != nil {
+			log.Error(err, "failed to read the pods, not deleting any branch ENI")
+			return deleteQueueRequeueRequest, nil
+		}
+		trunkENI.KeepBranchENIsOf(pods, cutoff)
+		trunkENI.DeleteCooledDownENIs(cutoff)
+	}
 	return deleteQueueRequeueRequest, nil
 }
 
@@ -572,8 +603,9 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 		trunkENI.PushENIsToFrontOfDeleteQueue(pod, branchENIs)
 		b.log.Info("pushed the ENIs to the delete queue as the node was replaced during branch ENI creation",
 			"ENI/s", branchENIs)
-		// The periodic sweep only reaches registered trunks.
-		trunkENI.DeleteCooledDownENIs()
+		// The periodic sweep only reaches registered trunks. Without a cutoff only ENIs of failed creates are deleted,
+		// because a running pod can still use the others.
+		trunkENI.DeleteCooledDownENIs(time.Time{})
 		return ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}, nil
 	}
 
@@ -582,7 +614,8 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 	err = b.apiWrapper.PodAPI.AnnotatePod(pod.Namespace, pod.Name, pod.UID,
 		config.ResourceNamePodENI, string(jsonBytes))
 	if err != nil {
-		trunkENI.PushENIsToFrontOfDeleteQueue(pod, branchENIs)
+		// The annotation can have been written nevertheless, so the ENIs are not deleted before their cooldown.
+		trunkENI.PushBranchENIsToCoolDownQueue(string(pod.UID))
 		b.log.Info("pushed the ENIs to the delete queue as failed to annotate the pod", "ENI/s", branchENIs)
 		b.apiWrapper.K8sAPI.BroadcastEvent(pod, ReasonBranchENIAnnotationFailed,
 			fmt.Sprintf("failed to annotate pod with branch ENI details: %v", err), v1.EventTypeWarning)
@@ -623,8 +656,7 @@ func (b *branchENIProvider) addTrunkToCache(nodeName string, instance ec2.EC2Ins
 	defer b.lock.Unlock()
 
 	// Replace any previous registration for this instance: a node re-initialized inside the delete window must
-	// supersede the old object so the delayed delete, keyed to that object, no-ops. InitTrunk rebuilds the used
-	// and queued branch state, so the fresh object fully replaces the old one.
+	// supersede it, so the delayed delete, keyed to that registration, no-ops.
 	if previous, ok := b.trunksByInstance[instanceID]; ok {
 		b.unindexTrunkLocked(previous)
 	}
@@ -642,9 +674,9 @@ func (b *branchENIProvider) unindexTrunkLocked(old trunkRegistration) {
 	}
 }
 
-// removeTrunkIfCurrent removes the registration only while it still holds the exact trunk the delete was
-// scheduled for; a node re-initialized inside the delete window registered a fresh object that must survive.
-func (b *branchENIProvider) removeTrunkIfCurrent(nodeName, instanceID string, expected trunk.TrunkENI) trunk.TrunkENI {
+// removeTrunkIfCurrent removes the trunk only while it still belongs to the registration the delete was scheduled for; a
+// node re-initialized inside the delete window keeps it.
+func (b *branchENIProvider) removeTrunkIfCurrent(nodeName, instanceID string, expected ec2.EC2Instance) trunk.TrunkENI {
 	if expected == nil {
 		return nil
 	}
@@ -652,7 +684,7 @@ func (b *branchENIProvider) removeTrunkIfCurrent(nodeName, instanceID string, ex
 	defer b.lock.Unlock()
 
 	entry, ok := b.trunksByInstance[instanceID]
-	if !ok || entry.nodeName != nodeName || entry.trunk != expected {
+	if !ok || entry.nodeName != nodeName || entry.instance != expected {
 		return nil
 	}
 	b.unindexTrunkLocked(entry)
