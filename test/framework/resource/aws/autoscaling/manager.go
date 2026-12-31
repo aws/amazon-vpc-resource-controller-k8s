@@ -15,6 +15,7 @@ package autoscaling
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -22,10 +23,17 @@ import (
 	autoscalingtypes "github.com/aws/aws-sdk-go-v2/service/autoscaling/types"
 )
 
+// ErrInstanceRefreshNotFound signals a not-yet-visible refresh (retryable),
+// distinct from permanent API errors.
+var ErrInstanceRefreshNotFound = errors.New("instance refresh not found")
+
 type Manager interface {
 	DescribeAutoScalingGroup(ctx context.Context, autoScalingGroupName string) ([]autoscalingtypes.AutoScalingGroup, error)
 	UpdateAutoScalingGroup(ctx context.Context, asgName string, desiredSize *int32) error
 	TerminateInstanceInAutoScalingGroup(ctx context.Context, instanceID string, shouldDecrementDesiredCapacity bool) error
+	StartInstanceRefresh(ctx context.Context, asgName string, preferences *autoscalingtypes.RefreshPreferences) (string, error)
+	DescribeInstanceRefresh(ctx context.Context, asgName string, instanceRefreshId string) (autoscalingtypes.InstanceRefresh, error)
+	CancelInstanceRefresh(ctx context.Context, asgName string) error
 }
 
 type defaultManager struct {
@@ -81,5 +89,38 @@ func (d defaultManager) TerminateInstanceInAutoScalingGroup(
 			ShouldDecrementDesiredCapacity: aws.Bool(shouldDecrementDesiredCapacity),
 		},
 	)
+	return err
+}
+
+func (d defaultManager) StartInstanceRefresh(ctx context.Context, asgName string, preferences *autoscalingtypes.RefreshPreferences) (string, error) {
+	in := &autoscaling.StartInstanceRefreshInput{
+		AutoScalingGroupName: aws.String(asgName),
+		Preferences:          preferences,
+	}
+	out, err := d.AutoScalingAPI.StartInstanceRefresh(ctx, in)
+	if err != nil {
+		return "", err
+	}
+	return *out.InstanceRefreshId, nil
+}
+
+func (d defaultManager) DescribeInstanceRefresh(ctx context.Context, asgName, instanceRefreshId string) (autoscalingtypes.InstanceRefresh, error) {
+	out, err := d.AutoScalingAPI.DescribeInstanceRefreshes(ctx, &autoscaling.DescribeInstanceRefreshesInput{
+		AutoScalingGroupName: aws.String(asgName),
+		InstanceRefreshIds:   []string{instanceRefreshId},
+	})
+	if err != nil {
+		return autoscalingtypes.InstanceRefresh{}, err
+	}
+	if len(out.InstanceRefreshes) == 0 {
+		return autoscalingtypes.InstanceRefresh{}, fmt.Errorf("%w: %s for asg %s", ErrInstanceRefreshNotFound, instanceRefreshId, asgName)
+	}
+	return out.InstanceRefreshes[0], nil
+}
+
+func (d defaultManager) CancelInstanceRefresh(ctx context.Context, asgName string) error {
+	_, err := d.AutoScalingAPI.CancelInstanceRefresh(ctx, &autoscaling.CancelInstanceRefreshInput{
+		AutoScalingGroupName: aws.String(asgName),
+	})
 	return err
 }
