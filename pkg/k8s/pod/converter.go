@@ -99,6 +99,7 @@ func (c *PodConverter) StripDownPod(pod *v1.Pod) *v1.Pod {
 			Name:              pod.Name,
 			Namespace:         pod.Namespace,
 			UID:               pod.UID,
+			ResourceVersion:   pod.ResourceVersion,
 			DeletionTimestamp: pod.DeletionTimestamp,
 			Annotations:       getVPCControllerAnnotations(pod.Annotations),
 		},

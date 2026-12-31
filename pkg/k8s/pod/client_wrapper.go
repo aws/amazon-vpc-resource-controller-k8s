@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -72,6 +73,7 @@ type PodClientAPIWrapper interface {
 	GetPod(namespace string, name string) (*v1.Pod, error)
 	ListPods(nodeName string) (*v1.PodList, error)
 	AnnotatePod(podNamespace string, podName string, uid types.UID, key string, val string) error
+	RemoveAnnotation(podNamespace string, podName string, uid types.UID, key string) error
 	GetPodFromAPIServer(ctx context.Context, namespace string, name string) (*v1.Pod, error)
 	GetRunningPodsOnNode(nodeName string) ([]v1.Pod, error)
 }
@@ -150,11 +152,10 @@ func (p *podClientAPIWrapper) AnnotatePod(podNamespace string, podName string, u
 	annotatePodRequestCallCount.WithLabelValues(key).Inc()
 	ctx := context.Background()
 
+	getPod := p.GetPod
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		// Get the latest copy of the pod from cache
-		var pod *v1.Pod
-		var err error
-		if pod, err = p.GetPod(podNamespace, podName); err != nil {
+		pod, err := getPod(podNamespace, podName)
+		if err != nil {
 			return err
 		}
 		// Prevent conditions where the Pod with same namespace/name is
@@ -164,9 +165,16 @@ func (p *podClientAPIWrapper) AnnotatePod(podNamespace string, podName string, u
 				"intended for Pod with UID %s", pod.UID, uid)
 		}
 		newPod := pod.DeepCopy()
+		if newPod.Annotations == nil {
+			newPod.Annotations = make(map[string]string)
+		}
 		newPod.Annotations[key] = val
 
-		return p.client.Patch(ctx, newPod, client.MergeFrom(pod))
+		// Bind the patch to the version whose UID we checked. On conflict bypass the stale informer.
+		getPod = func(namespace, name string) (*v1.Pod, error) {
+			return p.GetPodFromAPIServer(ctx, namespace, name)
+		}
+		return p.client.Patch(ctx, newPod, client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{}))
 	})
 
 	if err != nil {
@@ -174,6 +182,25 @@ func (p *podClientAPIWrapper) AnnotatePod(podNamespace string, podName string, u
 	}
 
 	return err
+}
+
+// RemoveAnnotation removes the annotation from the pod. It reads the pod from the API server, because the informer can miss
+// an annotation written just before. A pod that is gone, was recreated or has no such annotation needs no change.
+func (p *podClientAPIWrapper) RemoveAnnotation(podNamespace string, podName string, uid types.UID, key string) error {
+	ctx := context.Background()
+
+	return client.IgnoreNotFound(retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		pod, err := p.GetPodFromAPIServer(ctx, podNamespace, podName)
+		if err != nil {
+			return err
+		}
+		if _, annotated := pod.Annotations[key]; !annotated || pod.UID != uid {
+			return nil
+		}
+		newPod := pod.DeepCopy()
+		delete(newPod.Annotations, key)
+		return p.client.Patch(ctx, newPod, client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{}))
+	}))
 }
 
 // GetPod returns the pod object using the client cache
@@ -204,4 +231,33 @@ func (p *podClientAPIWrapper) GetPodFromAPIServer(ctx context.Context, namespace
 	}
 
 	return pod, err
+}
+
+// RunningPodsOnNode returns the running pods on the node with their annotation for the resource. The informer can still
+// miss one that was written just before, so a pod without the one it requests is read again.
+func RunningPodsOnNode(podAPI PodClientAPIWrapper, nodeName string, resourceName string) ([]v1.Pod, error) {
+	pods, err := podAPI.GetRunningPodsOnNode(nodeName)
+	if err != nil {
+		return nil, err
+	}
+	for i := range pods {
+		_, annotated := pods[i].Annotations[resourceName]
+		if annotated || !lo.ContainsBy(pods[i].Spec.Containers, func(container v1.Container) bool {
+			_, requested := container.Resources.Requests[v1.ResourceName(resourceName)]
+			return requested
+		}) {
+			continue
+		}
+		live, err := podAPI.GetPodFromAPIServer(context.Background(), pods[i].Namespace, pods[i].Name)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if live.UID == pods[i].UID {
+			pods[i].Annotations = live.Annotations
+		}
+	}
+	return pods, nil
 }

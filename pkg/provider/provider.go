@@ -14,12 +14,17 @@
 package provider
 
 import (
+	"errors"
+
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/pool"
 )
+
+// ErrInitLater means that InitResource changed nothing and has to run again shortly
+var ErrInitLater = errors.New("initialize the resource later")
 
 // ResourceProvider is the provider interface that each resource managed by the controller has to implement
 type ResourceProvider interface {

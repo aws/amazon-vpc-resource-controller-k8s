@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	rcv1alpha1 "github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 	mock_ec2 "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/aws/ec2"
@@ -333,7 +334,7 @@ func TestNode_InitResources_ColdInitsAfterTheCheckpointIsCleared(t *testing.T) {
 		WithRuntimeObjects(cniNode).
 		Build()
 	k8sAPI := k8s.NewK8sWrapper(fakeK8sClient, fakeK8sClient, fakeClientSet.NewSimpleClientset().CoreV1(), context.Background())
-	assert.NoError(t, k8sAPI.ClearCNINodeCheckpoint(nodeName))
+	assert.NoError(t, k8sAPI.ClearCNINodeCheckpoint(nodeName, instanceID))
 
 	mock := NewMock(ctrl, 1)
 	mock.NodeWithMock.k8sAPI = k8sAPI
@@ -432,6 +433,9 @@ func TestNode_InitResources_SecondProviderInitFails(t *testing.T) {
 
 	err := mock.NodeWithMock.InitResources(mock.MockResourceManager)
 	assert.NotNil(t, err)
+
+	// The failed initialization left nothing behind, so a delete does not ask for the providers again.
+	assert.NoError(t, mock.NodeWithMock.DeleteResources(mock.MockResourceManager))
 }
 
 // TestNode_DeleteResources tests that delete resources doesn't return an error when all resources are deleted without error
@@ -440,6 +444,7 @@ func TestNode_DeleteResources(t *testing.T) {
 	defer ctrl.Finish()
 
 	mock := NewMock(ctrl, 2)
+	mock.NodeWithMock.ready = true
 
 	mock.MockResourceManager.EXPECT().GetResourceProviders().Return(mock.ResourceProvider)
 
@@ -459,6 +464,7 @@ func TestNode_DeleteResources_SomeFail(t *testing.T) {
 	defer ctrl.Finish()
 
 	mock := NewMock(ctrl, 3)
+	mock.NodeWithMock.ready = true
 
 	mock.MockResourceManager.EXPECT().GetResourceProviders().Return(mock.ResourceProvider)
 
@@ -562,4 +568,24 @@ func TestNode_IsNitroInstance_NonNitro(t *testing.T) {
 	mock.MockInstance.EXPECT().Type().Return(nonNitroInstanceType)
 
 	assert.False(t, mock.NodeWithMock.IsNitroInstance())
+}
+
+// The node manager reads the instance ID under its own lock, so the read must not wait for an Init or Update that
+// holds the node lock while it calls EC2.
+func TestNode_GetNodeInstanceIDDoesNotWaitForTheNodeLock(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	managedNode := NewManagedNode(zap.New(), nodeName, instanceID, linux, mock_k8s.NewMockK8sWrapper(ctrl), mock_api.NewMockEC2APIHelper(ctrl))
+	managedNode.(*node).lock.Lock()
+	defer managedNode.(*node).lock.Unlock()
+
+	read := make(chan string, 1)
+	go func() { read <- managedNode.GetNodeInstanceID() }()
+	select {
+	case got := <-read:
+		assert.Equal(t, instanceID, got)
+	case <-time.After(time.Second):
+		t.Fatal("GetNodeInstanceID waited for the node lock")
+	}
 }

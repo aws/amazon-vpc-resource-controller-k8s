@@ -21,12 +21,9 @@ import (
 
 	mock_ec2 "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/aws/ec2"
 	mock_api "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/aws/ec2/api"
-	mock_k8s "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/k8s"
-	mock_cooldown "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/provider/branch/cooldown"
 
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
-	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/branch/cooldown"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsEc2 "github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -386,17 +383,17 @@ func TestTrunkENI_pushENIsToFrontOfDeleteQueue_RemovePodFromCache(t *testing.T) 
 	assert.NotContains(t, PodUID, trunkENI.uidToBranchENIMap)
 }
 
-// TestTrunkENI_popENIFromDeleteQueue tests if the queue has ENIs it must be removed from the queue on pop operation
-func TestTrunkENI_popENIFromDeleteQueue(t *testing.T) {
+// TestTrunkENI_popCooledDownENI tests if the queue has ENIs it must be removed from the queue on pop operation
+func TestTrunkENI_popCooledDownENI(t *testing.T) {
 	trunkENI := getMockTrunk()
 
 	trunkENI.deleteQueue = append(trunkENI.deleteQueue, EniDetails1)
-	eniDetails, hasENI := trunkENI.popENIFromDeleteQueue()
+	eniDetails, hasENI := trunkENI.popCooledDownENI(time.Now())
 
 	assert.True(t, hasENI)
 	assert.Equal(t, EniDetails1, eniDetails)
 
-	_, hasENI = trunkENI.popENIFromDeleteQueue()
+	_, hasENI = trunkENI.popCooledDownENI(time.Now())
 	assert.False(t, hasENI)
 }
 
@@ -595,20 +592,13 @@ func TestTrunkENI_deleteENI(t *testing.T) {
 
 // TestTrunkENI_DeleteCooledDownENIs_NotCooledDown tests that ENIs that have not cooled down are not deleted
 func TestTrunkENI_DeleteCooledDownENIs_NotCooledDown(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
 	trunkENI := getMockTrunk()
 
 	EniDetails1.deletionTimeStamp = time.Now()
 	EniDetails2.deletionTimeStamp = time.Now()
 	trunkENI.deleteQueue = append(trunkENI.deleteQueue, EniDetails1, EniDetails2)
 
-	mockK8sAPI := mock_k8s.NewMockK8sWrapper(ctrl)
-	mockK8sAPI.EXPECT().GetConfigMap(config.VpcCniConfigMapName, config.KubeSystemNamespace).Return(createCoolDownMockCM("30"), nil)
-	cooldown.InitCoolDownPeriod(mockK8sAPI, zap.New(zap.UseDevMode(true)).WithName("cooldown"))
-
-	trunkENI.DeleteCooledDownENIs()
+	trunkENI.DeleteCooledDownENIs(time.Now().Add(-30 * time.Second))
 	assert.Equal(t, 2, len(trunkENI.deleteQueue))
 }
 
@@ -631,11 +621,7 @@ func TestTrunkENI_DeleteCooledDownENIs_NoDeletionTimeStamp(t *testing.T) {
 	ec2APIHelper.EXPECT().DisassociateTrunkInterface(&MockAssociationID2).Return(nil)
 	ec2APIHelper.EXPECT().DeleteNetworkInterface(&EniDetails2.ID).Return(nil)
 
-	mockK8sAPI := mock_k8s.NewMockK8sWrapper(ctrl)
-	mockK8sAPI.EXPECT().GetConfigMap(config.VpcCniConfigMapName, config.KubeSystemNamespace).Return(createCoolDownMockCM("30"), nil)
-	cooldown.InitCoolDownPeriod(mockK8sAPI, zap.New(zap.UseDevMode(true)).WithName("cooldown"))
-
-	trunkENI.DeleteCooledDownENIs()
+	trunkENI.DeleteCooledDownENIs(time.Now().Add(-30 * time.Second))
 	assert.Equal(t, 0, len(trunkENI.deleteQueue))
 }
 
@@ -655,11 +641,7 @@ func TestTrunkENI_DeleteCooledDownENIs_CooledDownResource(t *testing.T) {
 	ec2APIHelper.EXPECT().DisassociateTrunkInterface(&MockAssociationID1).Return(nil)
 	ec2APIHelper.EXPECT().DeleteNetworkInterface(&EniDetails1.ID).Return(nil)
 
-	mockK8sAPI := mock_k8s.NewMockK8sWrapper(ctrl)
-	mockK8sAPI.EXPECT().GetConfigMap(config.VpcCniConfigMapName, config.KubeSystemNamespace).Return(createCoolDownMockCM("30"), nil)
-	cooldown.InitCoolDownPeriod(mockK8sAPI, zap.New(zap.UseDevMode(true)).WithName("cooldown"))
-
-	trunkENI.DeleteCooledDownENIs()
+	trunkENI.DeleteCooledDownENIs(time.Now().Add(-30 * time.Second))
 	assert.Equal(t, 1, len(trunkENI.deleteQueue))
 	assert.Equal(t, EniDetails2, trunkENI.deleteQueue[0])
 }
@@ -671,7 +653,6 @@ func TestTrunkENI_DeleteCooledDownENIs_DeleteFailed(t *testing.T) {
 	defer ctrl.Finish()
 
 	trunkENI, ec2APIHelper, _ := getMockHelperInstanceAndTrunkObject(ctrl)
-	coolDown := mock_cooldown.NewMockCoolDown(ctrl)
 	EniDetails1.deletionTimeStamp = time.Now().Add(-time.Second * 61)
 	EniDetails2.deletionTimeStamp = time.Now().Add(-time.Second * 62)
 	trunkENI.usedVlanIds[VlanId1] = true
@@ -679,17 +660,12 @@ func TestTrunkENI_DeleteCooledDownENIs_DeleteFailed(t *testing.T) {
 
 	trunkENI.deleteQueue = append(trunkENI.deleteQueue, EniDetails1, EniDetails2)
 
-	mockK8sAPI := mock_k8s.NewMockK8sWrapper(ctrl)
-	mockK8sAPI.EXPECT().GetConfigMap(config.VpcCniConfigMapName, config.KubeSystemNamespace).Return(createCoolDownMockCM("60"), nil)
-	cooldown.InitCoolDownPeriod(mockK8sAPI, zap.New(zap.UseDevMode(true)).WithName("cooldown"))
-
-	coolDown.EXPECT().GetCoolDownPeriod().Return(time.Second * 60).AnyTimes()
 	ec2APIHelper.EXPECT().DisassociateTrunkInterface(&MockAssociationID1).Return(nil).Times(MaxDeleteRetries)
 	ec2APIHelper.EXPECT().DeleteNetworkInterface(&EniDetails1.ID).Return(MockError).Times(MaxDeleteRetries)
 	ec2APIHelper.EXPECT().DisassociateTrunkInterface(&MockAssociationID2).Return(nil)
 	ec2APIHelper.EXPECT().DeleteNetworkInterface(&EniDetails2.ID).Return(nil)
 
-	trunkENI.DeleteCooledDownENIs()
+	trunkENI.DeleteCooledDownENIs(time.Now().Add(-30 * time.Second))
 	assert.Zero(t, len(trunkENI.deleteQueue))
 }
 
@@ -828,7 +804,7 @@ func TestTrunkENI_InitTrunk(t *testing.T) {
 				f.mockInstance.EXPECT().RestoredTrunkENIID().Return("")
 				f.mockInstance.EXPECT().TakeNetworkInterfaces().Return(nil)
 				f.mockInstance.EXPECT().CurrentInstanceSecurityGroups().Return(SecurityGroups)
-				f.mockEC2APIHelper.EXPECT().GetInstanceNetworkInterface(&InstanceId).Return([]awsEc2Types.InstanceNetworkInterface{}, nil)
+				f.mockEC2APIHelper.EXPECT().GetInstanceNetworkInterface(&InstanceId).Return([]awsEc2Types.InstanceNetworkInterface{{InterfaceType: aws.String("interface")}}, nil)
 				f.mockInstance.EXPECT().GetHighestUnusedDeviceIndex().Return(freeIndex, nil)
 				f.mockInstance.EXPECT().SubnetID().Return(SubnetId)
 				f.mockEC2APIHelper.EXPECT().CreateAndAttachNetworkInterface(&InstanceId, &SubnetId, SecurityGroups, f.trunkENI.nodeIDTag,
@@ -854,6 +830,18 @@ func TestTrunkENI_InitTrunk(t *testing.T) {
 			asserts: nil,
 		},
 		{
+			name: "ErrWhen_NoNWInterface, verifies no trunk is created when EC2 returns no interfaces",
+			prepare: func(f *fields) {
+				f.mockInstance.EXPECT().InstanceID().Return(InstanceId)
+				f.mockInstance.EXPECT().RestoredTrunkENIID().Return("")
+				f.mockInstance.EXPECT().TakeNetworkInterfaces().Return(nil)
+				f.mockEC2APIHelper.EXPECT().GetInstanceNetworkInterface(&InstanceId).Return([]awsEc2Types.InstanceNetworkInterface{}, nil)
+			},
+			args:    args{podList: []v1.Pod{*MockPod2}},
+			wantErr: true,
+			asserts: nil,
+		},
+		{
 			name: "GetTrunkError, verifies error is returned when get trunkENI call fails",
 			prepare: func(f *fields) {
 				f.mockInstance.EXPECT().InstanceID().Return(InstanceId)
@@ -871,7 +859,7 @@ func TestTrunkENI_InitTrunk(t *testing.T) {
 				f.mockInstance.EXPECT().InstanceID().Return(InstanceId)
 				f.mockInstance.EXPECT().RestoredTrunkENIID().Return("")
 				f.mockInstance.EXPECT().TakeNetworkInterfaces().Return(nil)
-				f.mockEC2APIHelper.EXPECT().GetInstanceNetworkInterface(&InstanceId).Return([]awsEc2Types.InstanceNetworkInterface{}, nil)
+				f.mockEC2APIHelper.EXPECT().GetInstanceNetworkInterface(&InstanceId).Return([]awsEc2Types.InstanceNetworkInterface{{InterfaceType: aws.String("interface")}}, nil)
 				f.mockInstance.EXPECT().GetHighestUnusedDeviceIndex().Return(int32(0), MockError)
 			},
 			args:    args{podList: []v1.Pod{*MockPod2}},
@@ -978,7 +966,7 @@ func TestTrunkENI_InitTrunk(t *testing.T) {
 			if tt.prepare != nil {
 				tt.prepare(&f)
 			}
-			err := f.trunkENI.InitTrunk(tt.args.podList)
+			err := f.trunkENI.InitTrunk(tt.args.podList, func([]v1.Pod) error { return nil })
 			assert.Equal(t, err != nil, tt.wantErr)
 			if tt.asserts != nil {
 				tt.asserts(&f)
@@ -1135,18 +1123,6 @@ func TestTrunkENI_Introspect(t *testing.T) {
 	)
 }
 
-func createCoolDownMockCM(cooldownTime string) *v1.ConfigMap {
-	return &v1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      config.VpcCniConfigMapName,
-			Namespace: config.KubeSystemNamespace,
-		},
-		Data: map[string]string{
-			config.BranchENICooldownPeriodKey: cooldownTime,
-		},
-	}
-}
-
 func TestTrunkENI_getConnectionTrackingSpec_WithValues(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1159,7 +1135,7 @@ func TestTrunkENI_getConnectionTrackingSpec_WithValues(t *testing.T) {
 	mockInstance.EXPECT().InstanceID().Return(InstanceId)
 	mockInstance.EXPECT().GetConnectionTrackingSpec().Return(&tcp, &udpStream, &udp)
 
-	spec := trunkENI.getConnectionTrackingSpec()
+	spec := trunkENI.getConnectionTrackingSpec(trunkENI.instance)
 	assert.NotNil(t, spec)
 	assert.Equal(t, &tcp, spec.TcpEstablishedTimeout)
 	assert.Equal(t, &udpStream, spec.UdpStreamTimeout)
@@ -1175,6 +1151,6 @@ func TestTrunkENI_getConnectionTrackingSpec_NilValues(t *testing.T) {
 	mockInstance.EXPECT().InstanceID().Return(InstanceId)
 	mockInstance.EXPECT().GetConnectionTrackingSpec().Return(nil, nil, nil)
 
-	spec := trunkENI.getConnectionTrackingSpec()
+	spec := trunkENI.getConnectionTrackingSpec(trunkENI.instance)
 	assert.Nil(t, spec)
 }

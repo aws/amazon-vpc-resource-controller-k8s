@@ -15,7 +15,9 @@ package crds
 
 import (
 	"context"
-	"time"
+	"maps"
+	"slices"
+	"sync"
 
 	"github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 	ec2API "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2/api"
@@ -30,12 +32,15 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 var (
@@ -76,6 +81,14 @@ type CNINodeReconciler struct {
 	vpcId              string
 	finalizerManager   k8s.FinalizerManager
 	newResourceCleaner func(nodeID string, eC2Wrapper ec2API.EC2Wrapper, vpcID string) cleanup.ResourceCleaner
+	// handoffs holds, per node name, the cniNodeHandoff of a CNINode finalized while its Node exists
+	handoffs sync.Map
+}
+
+// cniNodeHandoff carries the spec of a finalized CNINode over to the one recreated for the same Node
+type cniNodeHandoff struct {
+	nodeUID types.UID
+	spec    v1alpha1.CNINodeSpec
 }
 
 func NewCNINodeReconciler(
@@ -111,9 +124,13 @@ func NewCNINodeReconciler(
 // Reconciler will add the finalizer and cluster name tag if it does not exist and finalize on CNINode on deletion to clean up leaked resource on node
 func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	cniNode := &v1alpha1.CNINode{}
-	if err := r.Client.Get(ctx, req.NamespacedName, cniNode); err != nil {
-		// Ignore not found error
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+	err := r.Get(ctx, req.NamespacedName, cniNode)
+	if err != nil && !errors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	missing := errors.IsNotFound(err)
+	if !missing && cniNode.DeletionTimestamp.IsZero() {
+		r.handoffs.Delete(req.Name)
 	}
 
 	// Skip CNINodes owned by another controller (e.g. EKS Auto Mode). The owning
@@ -125,19 +142,59 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
-	nodeFound := true
 	node := &v1.Node{}
-	if err := r.Client.Get(ctx, req.NamespacedName, node); err != nil {
-		if errors.IsNotFound(err) {
-			nodeFound = false
-		} else {
-			r.log.Error(err, "failed to get the node object in CNINode reconciliation, will retry")
-			// Requeue request so it can be retried
-			return ctrl.Result{}, err
+	err = r.Get(ctx, req.NamespacedName, node)
+	if err != nil && !errors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	nodeFound := err == nil
+	if nodeFound && utils.IsAutoModeNode(node) {
+		if !missing && cniNode.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, nil
 		}
+		// The CNINode belongs to a standard node that had the name. Release it as if no Node existed, because our
+		// finalizer keeps Auto Mode from creating its own.
+		nodeFound = false
 	}
 
-	if cniNode.GetDeletionTimestamp().IsZero() {
+	if missing {
+		if !nodeFound || !node.DeletionTimestamp.IsZero() {
+			r.handoffs.Delete(req.Name)
+			return ctrl.Result{}, nil
+		}
+		err := r.createCNINodeForNode(ctx, node)
+		if errors.IsAlreadyExists(err) {
+			// The cache said NotFound but another writer recreated the object in the gap. Re-evaluate against
+			// the object that won.
+			return ctrl.Result{Requeue: true}, nil
+		}
+		if err != nil {
+			recreateCNINodeErrCount.Inc()
+			if r.k8sAPI != nil {
+				utils.SendNodeEventWithNodeObject(r.k8sAPI, node, utils.CNINodeCreateFailed,
+					"CNINode failed to be created by the vpc-resource-controller and will be retried", v1.EventTypeWarning, r.log)
+			}
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
+
+	if cniNode.DeletionTimestamp.IsZero() {
+		if nodeFound && utils.OwnedByReplacedNode(cniNode.OwnerReferences, node) {
+			takenOver := cniNode.DeepCopy()
+			takenOver.Spec = specFor(node, cniNode)
+			for i := range takenOver.OwnerReferences {
+				if takenOver.OwnerReferences[i].Kind == "Node" && takenOver.OwnerReferences[i].Name == node.Name {
+					takenOver.OwnerReferences[i].UID = node.UID
+				}
+			}
+			// It names the replaced instance. Only v1.7.4 to v1.7.7 wrote it.
+			delete(takenOver.Spec.Tags, config.NetworkInterfaceNodeIDKey)
+			r.log.Info("taking over CNINode of a replaced Node", "cniNode", cniNode.Name,
+				"nodeUID", node.UID)
+			return ctrl.Result{}, r.Client.Patch(ctx, takenOver,
+				client.MergeFromWithOptions(cniNode, client.MergeFromWithOptimisticLock{}))
+		}
 		shouldPatch := false
 		cniNodeCopy := cniNode.DeepCopy()
 		// Add cluster name tag if it does not exist
@@ -179,71 +236,63 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, nil
+	}
 
-	} else { // CNINode is marked for deletion
-		if !nodeFound {
-			//  node is also deleted, proceed with running the cleanup routine and remove the finalizer
-
-			// run cleanup for Linux nodes only
-			if val, ok := cniNode.ObjectMeta.Labels[config.NodeLabelOS]; ok && val == config.OSLinux {
-				r.log.Info("running the finalizer routine on cniNode", "cniNode", cniNode.Name)
-				// run cleanup when node id is present
-				if nodeID, ok := cniNode.Spec.Tags[config.NetworkInterfaceNodeIDKey]; ok && nodeID != "" {
-					if err := r.newResourceCleaner(nodeID, r.eC2Wrapper, r.vpcId).DeleteLeakedResources(); err != nil {
-						r.log.Error(err, "failed to cleanup resources during node termination")
-						ec2API.NodeTerminationENICleanupFailure.Inc()
-					}
-				}
+	if !nodeFound && cniNode.Labels[config.NodeLabelOS] == config.OSLinux {
+		if nodeID := cniNode.Spec.Tags[config.NetworkInterfaceNodeIDKey]; nodeID != "" {
+			if err := r.newResourceCleaner(nodeID, r.eC2Wrapper, r.vpcId).DeleteLeakedResources(); err != nil {
+				r.log.Error(err, "failed to cleanup resources during node termination")
+				ec2API.NodeTerminationENICleanupFailure.Inc()
 			}
-
-			if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
-				r.log.Error(err, "failed to remove finalizer on CNINode, will retry", "cniNode", cniNode.Name, "finalizer", config.NodeTerminationFinalizer)
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{}, nil
-		} else {
-			// node exists, do not run the cleanup routine(periodic cleanup routine will delete leaked ENIs), remove the finalizer,
-			// delete old CNINode and recreate CNINode from the object
-
-			// Create a copy to recreate CNINode object
-			newCNINode := &v1alpha1.CNINode{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            cniNode.Name,
-					Namespace:       "",
-					OwnerReferences: cniNode.OwnerReferences,
-					// TODO: should we include finalizers at object creation or let controller patch it on Create/Update event?
-					Finalizers: cniNode.Finalizers,
-				},
-				Spec: cniNode.Spec,
-			}
-
-			if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
-				r.log.Error(err, "failed to remove finalizer on CNINode, will retry")
-				return ctrl.Result{}, err
-			}
-			// wait till CNINode is deleted before recreation as the new object will be created with same name to avoid "object already exists" error
-			if err := r.waitTillCNINodeDeleted(client.ObjectKeyFromObject(newCNINode)); err != nil {
-				// raise event if CNINode was not deleted after removing the finalizer
-				r.k8sAPI.BroadcastEvent(cniNode, utils.CNINodeDeleteFailed, "CNINode delete failed, will be retried",
-					v1.EventTypeWarning)
-				// requeue to retry CNINode deletion if node exists
-				return ctrl.Result{}, err
-			}
-
-			r.log.Info("creating CNINode after it has been deleted as node still exists", "cniNode", newCNINode.Name)
-			recreateCNINodeCallCount.Inc()
-			if err := r.createCNINodeFromObj(ctx, newCNINode); err != nil {
-				recreateCNINodeErrCount.Inc()
-				// raise event on if CNINode is deleted and could not be recreated by controller
-				utils.SendNodeEventWithNodeName(r.k8sAPI, node.Name, utils.CNINodeCreateFailed,
-					"CNINode was deleted and failed to be recreated by the vpc-resource-controller", v1.EventTypeWarning, r.log)
-				// return nil as object is deleted and we cannot recreate the object now
-				return ctrl.Result{}, nil
-			}
-			r.log.Info("successfully recreated CNINode", "cniNode", newCNINode.Name)
 		}
 	}
+	hadFinalizer := slices.Contains(cniNode.Finalizers, config.NodeTerminationFinalizer)
+	// A new leader can find the CNINode of an unchanged Node without our finalizer, held by another one. A Node that
+	// registered since must not get the spec then.
+	if nodeFound && (hadFinalizer || ownedBy(node, cniNode)) {
+		// Saved first, because the response to the patch can be lost. It is a copy, because RemoveFinalizers reads the
+		// object again and can find another one.
+		r.handoffs.Store(req.Name, cniNodeHandoff{nodeUID: node.UID, spec: specFor(node, cniNode)})
+	}
+	if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
+		return ctrl.Result{}, err
+	}
+	if nodeFound && hadFinalizer {
+		recreateCNINodeCallCount.Inc()
+	}
+	// The CNINode watch reports when the object is gone, and it is recreated then.
 	return ctrl.Result{}, nil
+}
+
+func ownedBy(node *v1.Node, cniNode *v1alpha1.CNINode) bool {
+	return slices.ContainsFunc(cniNode.OwnerReferences, func(owner metav1.OwnerReference) bool { return owner.UID == node.UID })
+}
+
+// specFor returns a copy of the CNINode's spec for the Node. Features belong to the agent of the instance that wrote
+// them, so a Node that does not own the CNINode yet gets none from another instance, which the checkpoint names. The
+// features are kept if either instance is unknown, because an older agent of the same instance publishes them only once.
+func specFor(node *v1.Node, cniNode *v1alpha1.CNINode) v1alpha1.CNINodeSpec {
+	spec := *cniNode.Spec.DeepCopy()
+	checkpoint, instanceID := cniNode.Status.NodeNetworkState, utils.GetNodeInstanceID(node)
+	if checkpoint != nil && instanceID != "" && checkpoint.InstanceID != instanceID && !ownedBy(node, cniNode) {
+		spec.Features = nil
+	}
+	return spec
+}
+
+// standardNodeJoined admits the event of a standard Node that is new under its name
+var standardNodeJoined = predicate.Funcs{
+	CreateFunc: func(event event.CreateEvent) bool {
+		node, ok := event.Object.(*v1.Node)
+		return ok && !utils.IsAutoModeNode(node)
+	},
+	// An informer that missed a deletion while its watch was interrupted reports the replacement as an Update.
+	UpdateFunc: func(event event.UpdateEvent) bool {
+		node, ok := event.ObjectNew.(*v1.Node)
+		return ok && event.ObjectOld.GetUID() != node.UID && !utils.IsAutoModeNode(node)
+	},
+	DeleteFunc:  func(event event.DeleteEvent) bool { return false },
+	GenericFunc: func(event event.GenericEvent) bool { return false },
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -253,26 +302,36 @@ func (r *CNINodeReconciler) SetupWithManager(mgr ctrl.Manager, maxNodeConcurrent
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.CNINode{}).
+		Watches(&v1.Node{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
+			return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
+		}), builder.WithPredicates(standardNodeJoined)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: maxNodeConcurrentReconciles}).
 		Complete(r)
 }
 
-// waitTillCNINodeDeleted waits for CNINode to be deleted with timeout and returns error
-func (r *CNINodeReconciler) waitTillCNINodeDeleted(nameSpacedCNINode types.NamespacedName) error {
-	oldCNINode := &v1alpha1.CNINode{}
-
-	return wait.PollUntilContextTimeout(context.TODO(), 500*time.Millisecond, time.Second*3, true, func(ctx context.Context) (bool, error) {
-		if err := r.Client.Get(ctx, nameSpacedCNINode, oldCNINode); err != nil && errors.IsNotFound(err) {
-			return true, nil
-		}
-		return false, nil
-	})
-}
-
-// createCNINodeFromObj will create CNINode with backoff and returns error if CNINode is not recreated
-func (r *CNINodeReconciler) createCNINodeFromObj(ctx context.Context, newCNINode client.Object) error {
-	return retry.OnError(retry.DefaultBackoff, func(error) bool { return true },
-		func() error {
-			return r.Client.Create(ctx, newCNINode)
-		})
+func (r *CNINodeReconciler) createCNINodeForNode(ctx context.Context, node *v1.Node) error {
+	var spec v1alpha1.CNINodeSpec
+	if saved, ok := r.handoffs.Load(node.Name); ok && saved.(cniNodeHandoff).nodeUID == node.UID {
+		spec = saved.(cniNodeHandoff).spec
+	}
+	tags := map[string]string{}
+	maps.Copy(tags, spec.Tags)
+	tags[config.VPCCNIClusterNameKey] = r.clusterName
+	delete(tags, config.NetworkInterfaceNodeIDKey)
+	spec.Tags = tags
+	owner := metav1.NewControllerRef(node, v1.SchemeGroupVersion.WithKind("Node"))
+	owner.BlockOwnerDeletion = nil // setting it can require permission on nodes/finalizers, which this role lacks
+	cniNode := &v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            node.Name,
+			Namespace:       "",
+			OwnerReferences: []metav1.OwnerReference{*owner},
+			Labels: map[string]string{
+				config.NodeLabelOS: utils.GetNodeOS(node),
+			},
+			Finalizers: []string{config.NodeTerminationFinalizer},
+		},
+		Spec: spec,
+	}
+	return r.Client.Create(ctx, cniNode)
 }

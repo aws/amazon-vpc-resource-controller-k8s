@@ -27,6 +27,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	rcHealthz "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/healthz"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/node"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/resource"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
 	asyncWorker "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/worker"
@@ -35,6 +36,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/utils/keymutex"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 
@@ -47,12 +49,17 @@ type manager struct {
 	Log logr.Logger
 	// lock to prevent multiple routines to write/update to data store concurrently
 	lock sync.RWMutex
-	// dataStore is the in memory data store of all the managed/un-managed nodes in the cluster
+	// dataStore is the in memory data store of the current managed/un-managed node for each
+	// Kubernetes Node name. A replaced Node is retained by its async job, not by this cache.
 	dataStore map[string]node.Node
+	// retired holds, per node name, the managed nodes whose resources are not cleaned up yet
+	retired map[string][]node.Node
 	// resourceManager provides the resource provider for all supported resources
 	resourceManager resource.ResourceManager
 	// wrapper around the clients for all APIs used by controller
 	wrapper api.Wrapper
+	// lifecycleLocks run the async operations of one node name one at a time
+	lifecycleLocks keymutex.KeyMutex
 	// worker for performing async operation on node APIs
 	worker            asyncWorker.Worker
 	conditions        condition.Conditions
@@ -101,6 +108,15 @@ type AsyncOperationJob struct {
 
 const pausingHealthCheckDuration = 10 * time.Minute
 
+// lifecycleLockCount keeps unrelated node names from sharing a lock; the keymutex default is the CPU count.
+const lifecycleLockCount = 1024
+
+var (
+	// ErrCNINodeNotReady is returned while CNINodeReconciler creates or
+	// replaces the CNINode for a current Node.
+	ErrCNINodeNotReady = errors.New("waiting for CNINode reconciliation")
+)
+
 // NewNodeManager returns a new node manager
 func NewNodeManager(logger logr.Logger, resourceManager resource.ResourceManager,
 	wrapper api.Wrapper, worker asyncWorker.Worker, conditions condition.Conditions, clusterName string, controllerVersion string, healthzHandler *rcHealthz.HealthzHandler) (Manager, error) {
@@ -111,7 +127,9 @@ func NewNodeManager(logger logr.Logger, resourceManager resource.ResourceManager
 		resourceManager:   resourceManager,
 		Log:               logger,
 		dataStore:         make(map[string]node.Node),
+		retired:           make(map[string][]node.Node),
 		wrapper:           wrapper,
+		lifecycleLocks:    keymutex.NewHashed(lifecycleLockCount),
 		worker:            worker,
 		conditions:        conditions,
 		controllerVersion: controllerVersion,
@@ -163,7 +181,7 @@ func (m *manager) GetNode(nodeName string) (node node.Node, found bool) {
 	defer m.lock.RUnlock()
 
 	node, found = m.dataStore[nodeName]
-	return
+	return node, found
 }
 
 // AddNode adds the managed and un-managed nodes to the in memory data store, the
@@ -177,19 +195,51 @@ func (m *manager) AddNode(nodeName string) error {
 		return fmt.Errorf("failed to add node %s, doesn't exist in cache anymore", nodeName)
 	}
 
-	log := m.Log.WithValues("node name", k8sNode.Name, "request", "add")
-
-	var newNode node.Node
-	var nodeFound bool
-
-	_, nodeFound = m.dataStore[k8sNode.Name]
-	if nodeFound {
-		log.Info("node is already processed, not processing add event again")
+	if _, found := m.currentNode(k8sNode); found {
+		m.Log.Info("node is already processed, not processing add event again", "node name", k8sNode.Name)
 		return nil
 	}
+	return m.addNode(k8sNode)
+}
 
-	if err = m.CreateCNINodeIfNotExisting(k8sNode); err != nil {
-		m.Log.Error(err, "Failed to create CNINode for k8sNode", "NodeName", k8sNode.Name)
+// currentNode returns the cached node of the given Node's instance. It retires the cached node of another instance, so
+// that nothing uses it while the new one waits for its CNINode. The caller holds the manager lock.
+func (m *manager) currentNode(k8sNode *v1.Node) (node.Node, bool) {
+	cachedNode, found := m.dataStore[k8sNode.Name]
+	instanceID := utils.GetNodeInstanceID(k8sNode)
+	if !found || cachedNode.GetNodeInstanceID() == instanceID {
+		return cachedNode, found
+	}
+	if cachedNode.GetNodeInstanceID() != "" {
+		m.Log.Info("node name was reused by a new instance, replacing the cached node", "node name", k8sNode.Name,
+			"replaced instance", cachedNode.GetNodeInstanceID(), "instance", instanceID)
+	}
+	m.retireNode(k8sNode.Name, cachedNode)
+	return nil, false
+}
+
+// retireNode removes the node from the data store and cleans up its resources. The caller holds the manager lock.
+func (m *manager) retireNode(nodeName string, cachedNode node.Node) {
+	delete(m.dataStore, nodeName)
+	if cachedNode.IsManaged() {
+		m.retired[nodeName] = append(m.retired[nodeName], cachedNode)
+		m.worker.SubmitJob(AsyncOperationJob{op: Delete, node: cachedNode, nodeName: nodeName})
+	}
+}
+
+// addNode adds the node with the manager lock held
+func (m *manager) addNode(k8sNode *v1.Node) error {
+	nodeName := k8sNode.Name
+	log := m.Log.WithValues("node name", nodeName, "request", "add")
+
+	var newNode node.Node
+
+	if err := m.checkCNINodeReady(k8sNode); err != nil {
+		if errors.Is(err, ErrCNINodeNotReady) {
+			log.V(1).Info("waiting for CNINode reconciler")
+		} else {
+			m.Log.Error(err, "Failed to get CNINode for k8sNode", "NodeName", k8sNode.Name)
+		}
 		return err
 	}
 
@@ -198,8 +248,6 @@ func (m *manager) AddNode(nodeName string) error {
 		return err
 	}
 
-	var op AsyncOperation
-
 	if shouldManage {
 		newNode = node.NewManagedNode(m.Log, k8sNode.Name, utils.GetNodeInstanceID(k8sNode),
 			utils.GetNodeOS(k8sNode), m.wrapper.K8sAPI, m.wrapper.EC2API)
@@ -207,38 +255,40 @@ func (m *manager) AddNode(nodeName string) error {
 		if err != nil {
 			return err
 		}
-		m.dataStore[k8sNode.Name] = newNode
+		m.dataStore[nodeName] = newNode
 		log.Info("node added as a managed node")
-		op = Init
+		m.worker.SubmitJob(AsyncOperationJob{op: Init, node: newNode, nodeName: nodeName})
 	} else {
 		newNode = node.NewUnManagedNode(m.Log, k8sNode.Name, utils.GetNodeInstanceID(k8sNode),
 			utils.GetNodeOS(k8sNode))
-		m.dataStore[k8sNode.Name] = newNode
+		m.dataStore[nodeName] = newNode
 		log.V(1).Info("node added as an un-managed node")
-		return nil
 	}
 
-	m.worker.SubmitJob(AsyncOperationJob{
-		op:       op,
-		node:     newNode,
-		nodeName: nodeName,
-	})
 	return nil
 }
 
-func (m *manager) CreateCNINodeIfNotExisting(node *v1.Node) error {
-	if cniNode, err := m.wrapper.K8sAPI.GetCNINode(
-		types.NamespacedName{Name: node.Name},
-	); err != nil {
+// checkCNINodeReady returns ErrCNINodeNotReady until CNINodeReconciler has a CNINode for the current Node
+func (m *manager) checkCNINodeReady(node *v1.Node) error {
+	cniNode, err := m.wrapper.K8sAPI.GetCNINode(types.NamespacedName{Name: node.Name})
+	if err != nil {
 		if apierrors.IsNotFound(err) {
-			m.Log.Info("Will create a new CNINode", "CNINodeName", node.Name)
-			return m.wrapper.K8sAPI.CreateCNINode(node, m.clusterName)
+			// CNINodeReconciler owns creation and watches Node objects. Waiting
+			// here prevents the two reconcilers racing to create a replacement
+			// with different feature sets.
+			return fmt.Errorf("%w: %s", ErrCNINodeNotReady, node.Name)
 		}
 		return err
-	} else {
+	}
+	if !utils.OwnedByReplacedNode(cniNode.OwnerReferences, node) && cniNode.DeletionTimestamp.IsZero() {
 		m.Log.Info("The CNINode is already existing", "cninode", cniNode.Name, "features", cniNode.Spec.Features)
 		return nil
 	}
+	// The CNINode belongs to an earlier instance with the same node name, see EC2 private-IP reuse.
+	// CNINodeReconciler owns replacement. It either transfers ownership or
+	// recreates a deleting object with its features; the node manager waits
+	// for that stable result.
+	return fmt.Errorf("%w: %s", ErrCNINodeNotReady, cniNode.Name)
 }
 
 // UpdateNode updates the node object and, if the node is previously un-managed and now
@@ -256,10 +306,9 @@ func (m *manager) UpdateNode(nodeName string) error {
 
 	log := m.Log.WithValues("node name", nodeName, "request", "update")
 
-	cachedNode, found := m.dataStore[nodeName]
+	cachedNode, found := m.currentNode(k8sNode)
 	if !found {
-		m.Log.Info("the node doesn't exist in cache anymore, it might have been deleted")
-		return nil
+		return m.addNode(k8sNode)
 	}
 
 	var op AsyncOperation
@@ -283,11 +332,10 @@ func (m *manager) UpdateNode(nodeName string) error {
 		op = Init
 	case ManagedToUnManaged:
 		log.Info("node was being managed earlier, will be added as un-managed node now")
-		// Change the node in cache, but for de initializing all resource providers
-		// pass the async job the older cached value instead
+		m.retireNode(nodeName, cachedNode)
 		m.dataStore[nodeName] = node.NewUnManagedNode(m.Log, k8sNode.Name,
 			utils.GetNodeInstanceID(k8sNode), utils.GetNodeOS(k8sNode))
-		op = Delete
+		return nil
 	case StillManaged:
 		// We only need to update the Subnet for Managed Node. This subnet is required for creating
 		// Branch ENIs when user is using Custom Networking. In future, we should move this to
@@ -336,24 +384,12 @@ func (m *manager) DeleteNode(nodeName string) error {
 
 	log := m.Log.WithValues("node name", nodeName, "request", "delete")
 
-	cachedNode, nodeFound := m.dataStore[nodeName]
-	if !nodeFound {
+	cachedNode, found := m.dataStore[nodeName]
+	if !found {
 		log.Info("node not found in the data store, ignoring the event")
 		return nil
 	}
-
-	delete(m.dataStore, nodeName)
-
-	if !cachedNode.IsManaged() {
-		log.V(1).Info("un managed node removed from data store")
-		return nil
-	}
-
-	m.worker.SubmitJob(AsyncOperationJob{
-		op:       Delete,
-		node:     cachedNode,
-		nodeName: nodeName,
-	})
+	m.retireNode(nodeName, cachedNode)
 
 	log.Info("node removed from data store")
 
@@ -427,18 +463,30 @@ func (m *manager) performAsyncOperation(job interface{}) (ctrl.Result, error) {
 
 	log := m.Log.WithValues("node", asyncJob.nodeName, "operation", asyncJob.op)
 
+	m.lifecycleLocks.LockKey(asyncJob.nodeName)
+	defer m.lifecycleLocks.UnlockKey(asyncJob.nodeName)
+	m.cleanUpRetired(asyncJob.nodeName)
+	if asyncJob.op != Delete && !m.isCurrent(asyncJob) {
+		log.V(1).Info("skipping the operation of a superseded node registration")
+		return ctrl.Result{}, nil
+	}
+
 	var err error
 	switch asyncJob.op {
 	case Init:
 		utils.SendNodeEventWithNodeName(m.wrapper.K8sAPI, asyncJob.nodeName, utils.VersionNotice, fmt.Sprintf("The node is managed by VPC resource controller version %s", m.controllerVersion), v1.EventTypeNormal, m.Log)
 		err = asyncJob.node.InitResources(m.resourceManager)
+		if errors.Is(err, provider.ErrInitLater) {
+			log.Info("postponing the initialization of the node", "reason", err.Error())
+			return ctrl.Result{Requeue: true, RequeueAfter: time.Second}, nil
+		}
 		if err != nil {
 			if pauseHealthCheckOnError(err) && !m.SkipHealthCheck() {
 				m.setStopHealthCheck()
 				log.Info("node manager sets a pause on health check due to observing a EC2 error", "error", err.Error())
 			}
 			log.Error(err, "removing the node from cache as it failed to initialize")
-			m.removeNodeSafe(asyncJob.nodeName)
+			m.removeNodeSafe(asyncJob.nodeName, asyncJob.node)
 			// if initializing node failed, we want to make this visible although the manager will retry
 			// the trunk label will stay as false until retry succeed
 
@@ -447,12 +495,13 @@ func (m *manager) performAsyncOperation(job interface{}) (ctrl.Result, error) {
 		}
 
 		// If there's no error, we need to update the node so the capacity is advertised
-		asyncJob.op = Update
-		return m.performAsyncOperation(asyncJob)
+		if m.isCurrent(asyncJob) {
+			err = asyncJob.node.UpdateResources(m.resourceManager)
+		}
 	case Update:
 		err = asyncJob.node.UpdateResources(m.resourceManager)
 	case Delete:
-		err = asyncJob.node.DeleteResources(m.resourceManager)
+		// cleanUpRetired has done it
 	default:
 		m.Log.V(1).Info("no operation operation requested",
 			"node", asyncJob.nodeName)
@@ -538,11 +587,37 @@ func (m *manager) customNetworkEnabledInCNINode(node *v1.Node) (bool, error) {
 	return false, err
 }
 
-func (m *manager) removeNodeSafe(nodeName string) {
+// cleanUpRetired cleans up all earlier registrations of the node name, whichever of its jobs runs first. The caller
+// holds the lifecycle lock.
+func (m *manager) cleanUpRetired(nodeName string) {
+	m.lock.Lock()
+	retired := m.retired[nodeName]
+	delete(m.retired, nodeName)
+	m.lock.Unlock()
+
+	for _, earlier := range retired {
+		if err := earlier.DeleteResources(m.resourceManager); err != nil {
+			m.Log.Error(err, "failed to clean up an earlier registration of the node", "node", nodeName,
+				"instance", earlier.GetNodeInstanceID())
+		}
+	}
+}
+
+// isCurrent returns true if the job's node is still the registration cached for its name
+func (m *manager) isCurrent(job AsyncOperationJob) bool {
+	current, _ := m.GetNode(job.nodeName)
+	return current == job.node
+}
+
+// removeNodeSafe removes the given node only if it is still the current Node
+// for the name. A replacement must remain cached if an older Init fails.
+func (m *manager) removeNodeSafe(nodeName string, cachedNode node.Node) {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 
-	delete(m.dataStore, nodeName)
+	if m.dataStore[nodeName] == cachedNode {
+		delete(m.dataStore, nodeName)
+	}
 }
 
 func (m *manager) check() healthz.Checker {

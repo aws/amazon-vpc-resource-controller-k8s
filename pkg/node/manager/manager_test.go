@@ -16,6 +16,7 @@ package manager
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,8 +32,10 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/healthz"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/node"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
@@ -41,6 +44,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/keymutex"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
@@ -141,11 +145,13 @@ func NewMock(ctrl *gomock.Controller, existingDataStore map[string]node.Node) Mo
 	return Mock{
 		Manager: manager{
 			dataStore: existingDataStore,
+			retired:   map[string][]node.Node{},
 			Log:       zap.New(),
 			wrapper: api.Wrapper{
 				K8sAPI: mockK8sWrapper,
 				EC2API: mockEC2APIHelper,
 			},
+			lifecycleLocks:  keymutex.NewHashed(1),
 			worker:          mockAsyncWorker,
 			resourceManager: mockResourceManager,
 			conditions:      mockConditions,
@@ -204,7 +210,6 @@ func Test_AddNode_CNINode_Existing(t *testing.T) {
 
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(v1Node, nil).Times(1)
 	mock.MockWorker.EXPECT().SubmitJob(gomock.All(NewAsyncOperationMatcher(expectedJob)))
-	mock.MockK8sAPI.EXPECT().CreateCNINode(v1Node, mockClusterName).Return(nil).Times(0)
 	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: v1Node.Name}).Return(&rcV1alpha1.CNINode{}, nil).Times(2)
 
 	err := mock.Manager.AddNode(nodeName)
@@ -219,23 +224,14 @@ func Test_AddNode_CNINode_Not_Existing(t *testing.T) {
 
 	mock := NewMock(ctrl, map[string]node.Node{})
 
-	expectedJob := AsyncOperationJob{
-		op:       Init,
-		nodeName: nodeName,
-		node:     managedNode,
-	}
-
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(v1Node, nil).Times(1)
-	mock.MockWorker.EXPECT().SubmitJob(gomock.All(NewAsyncOperationMatcher(expectedJob)))
-	mock.MockK8sAPI.EXPECT().CreateCNINode(v1Node, mock.Manager.clusterName).Return(nil).Times(1)
 	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: v1Node.Name}).Return(
 		&rcV1alpha1.CNINode{}, apierrors.NewNotFound(schema.GroupResource{Group: "vpcresources.k8s.aws", Resource: "1"}, "test")).
-		Times(2)
+		Times(1)
 
 	err := mock.Manager.AddNode(nodeName)
-	assert.NoError(t, err)
-	assert.Contains(t, mock.Manager.dataStore, nodeName)
-	assert.True(t, AreNodesEqual(mock.Manager.dataStore[nodeName], managedNode))
+	assert.ErrorIs(t, err, ErrCNINodeNotReady)
+	assert.NotContains(t, mock.Manager.dataStore, nodeName)
 }
 
 func Test_AddNode_UnManaged(t *testing.T) {
@@ -248,15 +244,32 @@ func Test_AddNode_UnManaged(t *testing.T) {
 	nodeWithoutLabel.Labels = map[string]string{}
 
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(nodeWithoutLabel, nil).Times(1)
-	mock.MockK8sAPI.EXPECT().CreateCNINode(nodeWithoutLabel, mock.Manager.clusterName).Return(nil).Times(1)
 	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeWithoutLabel.Name}).Return(
-		&rcV1alpha1.CNINode{}, apierrors.NewNotFound(schema.GroupResource{Group: "vpcresources.k8s.aws", Resource: "1"}, "test")).
+		&rcV1alpha1.CNINode{}, nil).
 		Times(1) // unmanaged node won't check custom networking subnets and call GetCNINode only once
 
 	err := mock.Manager.AddNode(nodeName)
 	assert.NoError(t, err)
 	assert.Contains(t, mock.Manager.dataStore, nodeName)
 	assert.True(t, AreNodesEqual(mock.Manager.dataStore[nodeName], unManagedNode))
+}
+
+func Test_AddNode_WithoutProviderIDUsesNodeNameKey(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mock := NewMock(ctrl, map[string]node.Node{})
+	nodeWithoutProviderID := v1Node.DeepCopy()
+	nodeWithoutProviderID.Spec.ProviderID = ""
+	nodeWithoutProviderID.Labels = map[string]string{}
+
+	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(nodeWithoutProviderID, nil)
+	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeName}).
+		Return(&rcV1alpha1.CNINode{}, nil)
+
+	assert.NoError(t, mock.Manager.AddNode(nodeName))
+	assert.Contains(t, mock.Manager.dataStore, nodeName)
+	assert.NotContains(t, mock.Manager.dataStore, "")
 }
 
 func Test_AddNode_AlreadyAdded(t *testing.T) {
@@ -290,20 +303,11 @@ func Test_AddNode_CustomNetworking_CNINode(t *testing.T) {
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(nodeWithENIConfig, nil)
 	mock.MockK8sAPI.EXPECT().GetENIConfig(eniConfigName).Return(eniConfig, nil).Times(1)
 	mock.MockWorker.EXPECT().SubmitJob(gomock.All(NewAsyncOperationMatcher(job)))
-	mock.MockK8sAPI.EXPECT().CreateCNINode(nodeWithENIConfig, mock.Manager.clusterName).Return(nil).Times(1)
 	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeWithENIConfig.Name}).Return(&rcV1alpha1.CNINode{
 		Spec: rcV1alpha1.CNINodeSpec{
 			Features: []rcV1alpha1.Feature{{Name: rcV1alpha1.CustomNetworking, Value: eniConfigName}},
 		},
-	}, apierrors.NewNotFound(schema.GroupResource{Group: "vpcresources.k8s.aws", Resource: "1"}, "test"))
-	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeWithENIConfig.Name}).Return(
-		&rcV1alpha1.CNINode{
-			ObjectMeta: metav1.ObjectMeta{Name: nodeWithENIConfig.Name},
-			Spec: rcV1alpha1.CNINodeSpec{
-				Features: []rcV1alpha1.Feature{{Name: rcV1alpha1.CustomNetworking, Value: eniConfigName}},
-			},
-		}, nil,
-	).Times(2)
+	}, nil).Times(3)
 	err := mock.Manager.AddNode(nodeName)
 	assert.NoError(t, err)
 	assert.Contains(t, mock.Manager.dataStore, nodeName)
@@ -330,20 +334,11 @@ func Test_AddNode_CustomNetworking_CNINode_No_EniConfigName(t *testing.T) {
 	mock.MockK8sAPI.EXPECT().BroadcastEvent(nodeWithENIConfig, utils.EniConfigNameNotFoundReason, msg, v1.EventTypeWarning).Times(1)
 	mock.MockK8sAPI.EXPECT().GetENIConfig(eniConfigName).Return(eniConfig, nil).Times(0)
 	mock.MockWorker.EXPECT().SubmitJob(gomock.All(NewAsyncOperationMatcher(job))).Times(0)
-	mock.MockK8sAPI.EXPECT().CreateCNINode(nodeWithENIConfig, mock.Manager.clusterName).Return(nil).Times(1)
 	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeWithENIConfig.Name}).Return(&rcV1alpha1.CNINode{
 		Spec: rcV1alpha1.CNINodeSpec{
 			Features: []rcV1alpha1.Feature{{Name: rcV1alpha1.CustomNetworking}},
 		},
-	}, apierrors.NewNotFound(schema.GroupResource{Group: "vpcresources.k8s.aws", Resource: "1"}, "test"))
-	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeWithENIConfig.Name}).Return(
-		&rcV1alpha1.CNINode{
-			ObjectMeta: metav1.ObjectMeta{Name: nodeWithENIConfig.Name},
-			Spec: rcV1alpha1.CNINodeSpec{
-				Features: []rcV1alpha1.Feature{{Name: rcV1alpha1.CustomNetworking}},
-			},
-		}, nil,
-	).Times(2)
+	}, nil).Times(3)
 	err := mock.Manager.AddNode(nodeName)
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, utils.ErrNotFound))
@@ -367,12 +362,11 @@ func Test_AddNode_CustomNetworking_NodeLabel(t *testing.T) {
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(nodeWithENIConfig, nil)
 	mock.MockK8sAPI.EXPECT().GetENIConfig(eniConfigName).Return(eniConfig, nil).Times(1)
 	mock.MockWorker.EXPECT().SubmitJob(gomock.All(NewAsyncOperationMatcher(job)))
-	mock.MockK8sAPI.EXPECT().CreateCNINode(nodeWithENIConfig, mock.Manager.clusterName).Return(nil).Times(1)
 	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeWithENIConfig.Name}).Return(&rcV1alpha1.CNINode{
 		Spec: rcV1alpha1.CNINodeSpec{
 			Features: []rcV1alpha1.Feature{{Name: rcV1alpha1.CustomNetworking}},
 		},
-	}, apierrors.NewNotFound(schema.GroupResource{Group: "vpcresources.k8s.aws", Resource: "1"}, "test")).Times(1)
+	}, nil).Times(1)
 
 	err := mock.Manager.AddNode(nodeName)
 	assert.NoError(t, err)
@@ -400,12 +394,11 @@ func Test_AddNode_CustomNetworking_Incorrect_ENIConfig(t *testing.T) {
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(nodeWithENIConfig, nil)
 	mock.MockK8sAPI.EXPECT().GetENIConfig(eniConfigName).Return(eniConfig_empty_sg, nil)
 	mock.MockWorker.EXPECT().SubmitJob(gomock.All(NewAsyncOperationMatcher(job)))
-	mock.MockK8sAPI.EXPECT().CreateCNINode(nodeWithENIConfig, mockClusterName).Return(nil).Times(1)
 	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeWithENIConfig.Name}).Return(&rcV1alpha1.CNINode{
 		Spec: rcV1alpha1.CNINodeSpec{
 			Features: []rcV1alpha1.Feature{{Name: rcV1alpha1.CustomNetworking}},
 		},
-	}, apierrors.NewNotFound(schema.GroupResource{Group: "vpcresources.k8s.aws", Resource: "1"}, "test"))
+	}, nil)
 
 	err := mock.Manager.AddNode(nodeName)
 	assert.NoError(t, err)
@@ -424,9 +417,8 @@ func Test_AddNode_CustomNetworking_NoENIConfig(t *testing.T) {
 	nodeWithENIConfig.Labels[config.CustomNetworkingLabel] = eniConfigName
 
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(nodeWithENIConfig, nil)
-	mock.MockK8sAPI.EXPECT().CreateCNINode(nodeWithENIConfig, mock.Manager.clusterName).Return(nil).Times(1)
 	mock.MockK8sAPI.EXPECT().GetENIConfig(eniConfigName).Return(nil, mockError)
-	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeWithENIConfig.Name}).Return(&rcV1alpha1.CNINode{}, apierrors.NewNotFound(schema.GroupResource{Group: "vpcresources.k8s.aws", Resource: "1"}, "test"))
+	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeWithENIConfig.Name}).Return(&rcV1alpha1.CNINode{}, nil)
 
 	err := mock.Manager.AddNode(nodeName)
 	assert.NotContains(t, mock.Manager.dataStore, nodeName)
@@ -480,24 +472,26 @@ func Test_UpdateNode_ManagedToUnManaged(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mock := NewMock(ctrl, map[string]node.Node{nodeName: managedNode})
-
-	job := AsyncOperationJob{
-		op:       Delete,
-		nodeName: nodeName,
-		node:     managedNode, // should pass the older cached value, instead of new node
-	}
+	mock := NewMock(ctrl, map[string]node.Node{})
+	mock.Manager.dataStore[nodeName] = mock.MockNode
+	mock.MockNode.EXPECT().IsManaged().Return(true).AnyTimes()
+	mock.MockNode.EXPECT().GetNodeInstanceID().Return(instanceID).AnyTimes()
 
 	updatedNode := v1Node.DeepCopy()
 	updatedNode.Labels = map[string]string{}
 
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(updatedNode, nil)
-	mock.MockWorker.EXPECT().SubmitJob(gomock.All(NewAsyncOperationMatcher(job)))
+	var submitted interface{}
+	mock.MockWorker.EXPECT().SubmitJob(AsyncOperationJob{op: Delete, node: mock.MockNode, nodeName: nodeName}).
+		Do(func(job interface{}) { submitted = job })
 
 	err := mock.Manager.UpdateNode(nodeName)
 	assert.NoError(t, err)
 	assert.Contains(t, mock.Manager.dataStore, nodeName)
 	assert.True(t, AreNodesEqual(mock.Manager.dataStore[nodeName], unManagedNode))
+	mock.MockNode.EXPECT().DeleteResources(mock.MockResourceManager).Return(nil)
+	_, err = mock.Manager.performAsyncOperation(submitted)
+	assert.NoError(t, err)
 }
 
 func Test_UpdateNode_UnManagedToManaged(t *testing.T) {
@@ -633,7 +627,8 @@ func Test_performAsyncOperation(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mock := NewMock(ctrl, map[string]node.Node{nodeName: managedNode})
+	mock := NewMock(ctrl, map[string]node.Node{})
+	mock.Manager.dataStore[nodeName] = mock.MockNode
 
 	job := AsyncOperationJob{
 		node:     mock.MockNode,
@@ -657,6 +652,7 @@ func Test_performAsyncOperation(t *testing.T) {
 	assert.NoError(t, err)
 
 	job.op = Delete
+	mock.Manager.retired[nodeName] = []node.Node{mock.MockNode}
 	mock.MockNode.EXPECT().DeleteResources(mock.MockResourceManager).Return(nil)
 	_, err = mock.Manager.performAsyncOperation(job)
 	assert.NoError(t, err)
@@ -670,7 +666,8 @@ func Test_performAsyncOperation_fail(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mock := NewMock(ctrl, map[string]node.Node{nodeName: managedNode})
+	mock := NewMock(ctrl, map[string]node.Node{})
+	mock.Manager.dataStore[nodeName] = mock.MockNode
 
 	job := AsyncOperationJob{
 		node:     mock.MockNode,
@@ -679,6 +676,7 @@ func Test_performAsyncOperation_fail(t *testing.T) {
 	}
 
 	mock.MockNode.EXPECT().InitResources(mock.MockResourceManager).Return(&node.ErrInitResources{})
+	mock.MockNode.EXPECT().GetNodeInstanceID().Return(instanceID).AnyTimes()
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(v1Node, nil)
 	mock.MockK8sAPI.EXPECT().BroadcastEvent(v1Node, utils.VersionNotice, fmt.Sprintf("The node is managed by VPC resource controller version %s", mock.Manager.controllerVersion), v1.EventTypeNormal).Times(1)
 
@@ -687,11 +685,29 @@ func Test_performAsyncOperation_fail(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// A postponed Init runs again without a new Node event, and holds no lock or worker until then.
+func Test_performAsyncOperation_initLater(t *testing.T) {
+	mock := NewMock(gomock.NewController(t), map[string]node.Node{})
+	mock.Manager.dataStore[nodeName] = mock.MockNode
+	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(v1Node, nil).AnyTimes()
+	mock.MockK8sAPI.EXPECT().BroadcastEvent(v1Node, utils.VersionNotice, gomock.Any(), v1.EventTypeNormal).AnyTimes()
+	mock.MockNode.EXPECT().InitResources(mock.MockResourceManager).
+		Return(&node.ErrInitResources{Err: fmt.Errorf("busy: %w", provider.ErrInitLater)})
+
+	result, err := mock.Manager.performAsyncOperation(AsyncOperationJob{node: mock.MockNode, nodeName: nodeName, op: Init})
+
+	assert.NoError(t, err)
+	assert.Equal(t, time.Second, result.RequeueAfter)
+	assert.True(t, result.Requeue)
+	assert.Contains(t, mock.Manager.dataStore, nodeName)
+}
+
 func Test_performAsyncOperation_fail_pausingHealthCheck(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	mock := NewMock(ctrl, map[string]node.Node{nodeName: managedNode})
+	mock := NewMock(ctrl, map[string]node.Node{})
+	mock.Manager.dataStore[nodeName] = mock.MockNode
 
 	job := AsyncOperationJob{
 		node:     mock.MockNode,
@@ -702,6 +718,7 @@ func Test_performAsyncOperation_fail_pausingHealthCheck(t *testing.T) {
 	mock.MockNode.EXPECT().InitResources(mock.MockResourceManager).Return(&node.ErrInitResources{
 		Err: errors.New("RequestLimitExceeded: Request limit exceeded.\n\tstatus code: 503, request id: 123-123-123-123-123"),
 	}).Times(2)
+	mock.MockNode.EXPECT().GetNodeInstanceID().Return(instanceID).AnyTimes()
 	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(v1Node, nil).Times(2)
 	mock.MockK8sAPI.EXPECT().BroadcastEvent(v1Node, utils.VersionNotice, fmt.Sprintf("The node is managed by VPC resource controller version %s", mock.Manager.controllerVersion), v1.EventTypeNormal).Times(2)
 
@@ -712,6 +729,7 @@ func Test_performAsyncOperation_fail_pausingHealthCheck(t *testing.T) {
 	assert.NoError(t, err)
 
 	time.Sleep(time.Second * 2)
+	mock.Manager.dataStore[nodeName] = mock.MockNode // the next event adds the node again
 	_, err = mock.Manager.performAsyncOperation(job)
 	assert.NoError(t, err)
 	time.Sleep(time.Millisecond * 100)
@@ -990,4 +1008,210 @@ func Test_TrunkEnabledInCNINode(t *testing.T) {
 			assert.Equal(t, test.managed, managed)
 		})
 	}
+}
+
+// replacementNode returns a Node that reuses nodeName for a new EC2 instance, as happens after private-IP reuse.
+func replacementNode(newInstanceID string, uid types.UID) *v1.Node {
+	n := v1Node.DeepCopy()
+	n.UID = uid
+	n.Spec.ProviderID = "aws:///us-west-2c/" + newInstanceID
+	return n
+}
+
+// The Node delete and create collapsed into one reconcile, so the cache still holds the old instance when the
+// replacement's update arrives. The old instance is retired and the replacement is initialized.
+func Test_UpdateNode_NodeNameReusedByNewInstance(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	newInstanceID := "i-0fedcba09876543210"
+	oldNode := mock_node.NewMockNode(ctrl)
+	oldNode.EXPECT().GetNodeInstanceID().Return(instanceID).AnyTimes()
+	oldNode.EXPECT().IsManaged().Return(true).AnyTimes()
+	oldNode.EXPECT().UpdateCustomNetworkingSpecs(gomock.Any(), gomock.Any()).AnyTimes()
+	mock := NewMock(ctrl, map[string]node.Node{nodeName: oldNode})
+
+	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(replacementNode(newInstanceID, "uid-new"), nil).AnyTimes()
+	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeName}).Return(&rcV1alpha1.CNINode{}, nil).AnyTimes()
+	var jobs []AsyncOperationJob
+	mock.MockWorker.EXPECT().SubmitJob(gomock.Any()).Do(func(job interface{}) {
+		jobs = append(jobs, job.(AsyncOperationJob))
+	}).AnyTimes()
+
+	assert.NoError(t, mock.Manager.UpdateNode(nodeName))
+
+	assert.Equal(t, newInstanceID, mock.Manager.dataStore[nodeName].GetNodeInstanceID())
+	assert.Equal(t, []AsyncOperationJob{
+		{op: Delete, node: oldNode, nodeName: nodeName},
+		{op: Init, node: mock.Manager.dataStore[nodeName], nodeName: nodeName},
+	}, jobs)
+}
+
+// The old instance is retired before any step for the new one that can wait or fail, so that neither its queued jobs nor
+// pod events for the new Node reach its resources. The wait must not retire or log it again.
+func Test_NodeNameReuseRetiresOldInstanceBeforeNewOneIsReady(t *testing.T) {
+	waiting := func(k8sAPI *mock_k8s.MockK8sWrapper) {
+		k8sAPI.EXPECT().GetCNINode(gomock.Any()).
+			Return(nil, apierrors.NewNotFound(schema.GroupResource{Resource: "cninodes"}, nodeName)).AnyTimes()
+	}
+	noENIConfig := func(k8sAPI *mock_k8s.MockK8sWrapper) {
+		k8sAPI.EXPECT().GetCNINode(gomock.Any()).Return(&rcV1alpha1.CNINode{}, nil).AnyTimes()
+		k8sAPI.EXPECT().GetENIConfig(eniConfigName).Return(nil, mockError).AnyTimes()
+	}
+	for name, tc := range map[string]struct {
+		prepare func(*mock_k8s.MockK8sWrapper)
+		process func(*manager) error
+	}{
+		"update, CNINode not ready": {waiting, func(m *manager) error { return m.UpdateNode(nodeName) }},
+		"add, CNINode not ready":    {waiting, func(m *manager) error { return m.AddNode(nodeName) }},
+		"update, no ENIConfig":      {noENIConfig, func(m *manager) error { return m.UpdateNode(nodeName) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := NewMock(gomock.NewController(t), map[string]node.Node{nodeName: managedNode})
+			reuseLogs := 0
+			mock.Manager.Log = funcr.New(func(_, args string) {
+				if strings.Contains(args, "node name was reused") {
+					reuseLogs++
+				}
+			}, funcr.Options{})
+			replacement := replacementNode("i-0fedcba09876543210", "uid-new")
+			replacement.Labels[config.CustomNetworkingLabel] = eniConfigName
+			mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(replacement, nil).AnyTimes()
+			tc.prepare(mock.MockK8sAPI)
+			mock.MockWorker.EXPECT().SubmitJob(AsyncOperationJob{op: Delete, node: managedNode, nodeName: nodeName})
+
+			for range 2 {
+				assert.Error(t, tc.process(&mock.Manager))
+				assert.NotContains(t, mock.Manager.dataStore, nodeName)
+			}
+			assert.Equal(t, 1, reuseLogs)
+		})
+	}
+}
+
+// NodeManager leaves ownership transfer to CNINodeReconciler, which can preserve features without retaining them
+// in NodeManager memory.
+func Test_AddNode_WaitsForCNINodeReconcilerToTakeOverReplacedCNINode(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mock := NewMock(ctrl, map[string]node.Node{})
+	k8sNode := replacementNode(instanceID, "uid-new")
+	stale := &rcV1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            nodeName,
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: nodeName, UID: "uid-old"}},
+		},
+		Spec: rcV1alpha1.CNINodeSpec{Features: []rcV1alpha1.Feature{{Name: rcV1alpha1.SecurityGroupsForPods}}},
+	}
+
+	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(k8sNode, nil)
+	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeName}).Return(stale, nil).AnyTimes()
+	assert.ErrorIs(t, mock.Manager.AddNode(nodeName), ErrCNINodeNotReady)
+}
+
+// GC already marked the old instance's CNINode for deletion. AddNode must wait for it to go away instead of
+// managing the replacement with the deleting object.
+func Test_AddNode_WaitsForDeletingCNINodeOfReplacedInstance(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mock := NewMock(ctrl, map[string]node.Node{})
+	features := []rcV1alpha1.Feature{{Name: rcV1alpha1.SecurityGroupsForPods}}
+	deleting := &rcV1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              nodeName,
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "Node", Name: nodeName, UID: "uid-old"}},
+			DeletionTimestamp: &metav1.Time{Time: time.Now()},
+			Finalizers:        []string{config.NodeTerminationFinalizer},
+		},
+		Spec: rcV1alpha1.CNINodeSpec{Features: features},
+	}
+	k8sNode := replacementNode(instanceID, "uid-new")
+	notFound := apierrors.NewNotFound(schema.GroupResource{Resource: "cninodes"}, nodeName)
+
+	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(k8sNode, nil).Times(2)
+	gomock.InOrder(
+		mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeName}).Return(deleting, nil),
+		mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeName}).Return(nil, notFound),
+	)
+	assert.ErrorIs(t, mock.Manager.AddNode(nodeName), ErrCNINodeNotReady)
+	assert.NotContains(t, mock.Manager.dataStore, nodeName)
+
+	// Once deletion reaches NotFound, the NodeManager still waits: the CNINodeReconciler
+	// must recreate the object before NodeManager can initialize this instance.
+	assert.ErrorIs(t, mock.Manager.AddNode(nodeName), ErrCNINodeNotReady)
+}
+
+// The new instance that reused the node name is not selected for management, so the job only retires the old one.
+func Test_UpdateNode_NodeNameReusedByUnmanagedInstance(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	newInstanceID := "i-0fedcba09876543210"
+	oldNode := mock_node.NewMockNode(ctrl)
+	oldNode.EXPECT().GetNodeInstanceID().Return(instanceID).AnyTimes()
+	oldNode.EXPECT().IsManaged().Return(true).AnyTimes()
+	mock := NewMock(ctrl, map[string]node.Node{nodeName: oldNode})
+
+	k8sNode := replacementNode(newInstanceID, "uid-new")
+	delete(k8sNode.Labels, config.HasTrunkAttachedLabel)
+	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(k8sNode, nil)
+	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeName}).Return(&rcV1alpha1.CNINode{}, nil).AnyTimes()
+	var jobs []AsyncOperationJob
+	mock.MockWorker.EXPECT().SubmitJob(gomock.Any()).Do(func(job interface{}) {
+		jobs = append(jobs, job.(AsyncOperationJob))
+	}).AnyTimes()
+
+	assert.NoError(t, mock.Manager.UpdateNode(nodeName))
+
+	assert.False(t, mock.Manager.dataStore[nodeName].IsManaged())
+	assert.Equal(t, newInstanceID, mock.Manager.dataStore[nodeName].GetNodeInstanceID())
+	if assert.Len(t, jobs, 1) {
+		assert.Equal(t, Delete, jobs[0].op)
+		assert.Equal(t, oldNode, jobs[0].node)
+	}
+}
+
+// NodeManager does not create a CNINode. The dedicated reconciler owns creation,
+// which avoids retaining feature state in NodeManager memory.
+func Test_AddNode_WaitsForCNINodeReconcilerToCreateCNINode(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mock := NewMock(ctrl, map[string]node.Node{})
+	k8sNode := replacementNode(instanceID, "uid-new")
+	notFound := apierrors.NewNotFound(schema.GroupResource{Resource: "cninodes"}, nodeName)
+
+	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(k8sNode, nil)
+	mock.MockK8sAPI.EXPECT().GetCNINode(types.NamespacedName{Name: nodeName}).Return(nil, notFound)
+
+	assert.ErrorIs(t, mock.Manager.AddNode(nodeName), ErrCNINodeNotReady)
+}
+
+// A failed Init of an instance that a new instance with the same node name replaced meanwhile must not remove the
+// new instance's cached node.
+func Test_performAsyncOperation_failKeepsNodeOfNewInstance(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	newNode := mock_node.NewMockNode(ctrl)
+	mock := NewMock(ctrl, map[string]node.Node{})
+	mock.Manager.dataStore[nodeName] = mock.MockNode
+
+	job := AsyncOperationJob{
+		node:     mock.MockNode,
+		nodeName: nodeName,
+		op:       Init,
+	}
+
+	mock.MockNode.EXPECT().InitResources(mock.MockResourceManager).Do(func(interface{}) {
+		mock.Manager.dataStore[nodeName] = newNode
+	}).Return(&node.ErrInitResources{})
+	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(v1Node, nil)
+	mock.MockK8sAPI.EXPECT().BroadcastEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+
+	_, err := mock.Manager.performAsyncOperation(job)
+	assert.NoError(t, err)
+	assert.Equal(t, newNode, mock.Manager.dataStore[nodeName])
 }

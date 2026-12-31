@@ -15,6 +15,7 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"testing/synctest"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appV1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -34,11 +36,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	fakeClientSet "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeClient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
 var (
@@ -56,7 +60,7 @@ var (
 				config.NodeLabelOS: config.OSLinux,
 			},
 		},
-		Spec: v1.NodeSpec{},
+		Spec: v1.NodeSpec{ProviderID: "aws:///us-west-2a/i-00000000000000000"},
 		Status: v1.NodeStatus{
 			Capacity: v1.ResourceList{
 				v1.ResourceName(existingResource): *resource.NewQuantity(existingResourceQuantity, resource.DecimalExponent),
@@ -111,7 +115,7 @@ func TestK8sWrapper_AdvertiseCapacity(t *testing.T) {
 
 	// Advertise capacity
 	capacityToAdvertise := 10
-	err := wrapper.AdvertiseCapacityIfNotSet(nodeName, mockResourceName, capacityToAdvertise)
+	err := wrapper.AdvertiseCapacityIfNotSet(nodeName, "i-00000000000000000", mockResourceName, capacityToAdvertise)
 	assert.NoError(t, err)
 
 	// Get the node from the client and verify the capacity is set
@@ -130,7 +134,7 @@ func TestK8sWrapper_AdvertiseCapacity_Err(t *testing.T) {
 	wrapper, _, _ := getMockK8sWrapperWithClient(ctrl, []runtime.Object{mockNode, mockDeployment, mockDS})
 
 	deletedNodeName := "deleted-node"
-	err := wrapper.AdvertiseCapacityIfNotSet(deletedNodeName, mockResourceName, 10)
+	err := wrapper.AdvertiseCapacityIfNotSet(deletedNodeName, "i-00000000000000000", mockResourceName, 10)
 	assert.NotNil(t, err)
 }
 
@@ -143,13 +147,13 @@ func TestK8sWrapper_AdvertiseCapacity_Node_Nil_Capacity(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: nodeName,
 		},
-		Spec: v1.NodeSpec{},
+		Spec: v1.NodeSpec{ProviderID: "aws:///us-west-2a/i-00000000000000000"},
 		Status: v1.NodeStatus{
 			Capacity: nil,
 		},
 	}
 	wrapper, _, _ := getMockK8sWrapperWithClient(ctrl, []runtime.Object{mockErrNode})
-	err := wrapper.AdvertiseCapacityIfNotSet(nodeName, mockResourceName, 10)
+	err := wrapper.AdvertiseCapacityIfNotSet(nodeName, "i-00000000000000000", mockResourceName, 10)
 	assert.NotNil(t, err)
 	assert.True(t, errors.IsConflict(err))
 }
@@ -158,7 +162,7 @@ func TestK8sWrapper_AdvertiseCapacity_Node_Nil_Capacity(t *testing.T) {
 func TestK8sWrapper_AdvertiseCapacity_AlreadySet(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	wrapper, _, _ := getMockK8sWrapperWithClient(ctrl, []runtime.Object{mockNode, mockDeployment, mockDS})
-	err := wrapper.AdvertiseCapacityIfNotSet(nodeName, existingResource, 5)
+	err := wrapper.AdvertiseCapacityIfNotSet(nodeName, "i-00000000000000000", existingResource, 5)
 
 	capacity := mockNode.Status.Capacity[v1.ResourceName(existingResource)]
 	assert.NoError(t, err)
@@ -202,30 +206,6 @@ func TestK8sWrapper_GetDeployment_Err(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestK8sWrapper_CreateCNINodeWithExistedObject_NoError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	wrapper, _, _ := getMockK8sWrapperWithClient(ctrl, []runtime.Object{mockCNINode})
-
-	err := wrapper.CreateCNINode(mockNode, mockClusterName)
-	assert.NoError(t, err)
-	cniNode, err := wrapper.GetCNINode(types.NamespacedName{Name: mockNode.Name})
-	assert.NoError(t, err)
-	assert.Equal(t, mockNode.Name, cniNode.Name)
-	err = wrapper.CreateCNINode(mockNode, mockClusterName)
-	assert.NoError(t, err)
-}
-
-func TestK8sWrapper_CreateCNINode_NoError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	wrapper, _, _ := getMockK8sWrapperWithClient(ctrl, []runtime.Object{mockCNINode})
-
-	err := wrapper.CreateCNINode(mockNode, mockClusterName)
-	assert.NoError(t, err)
-	cniNode, err := wrapper.GetCNINode(types.NamespacedName{Name: mockNode.Name})
-	assert.NoError(t, err)
-	assert.Equal(t, mockNode.Name, cniNode.Name)
-}
-
 func TestPatchCNINodeCheckpointPreservesExistingStatus(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = v1.AddToScheme(scheme)
@@ -257,7 +237,7 @@ func TestPatchCNINodeCheckpointPreservesExistingStatus(t *testing.T) {
 	k8sClient := fakeClient.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.CNINode{}).
-		WithRuntimeObjects(cniNode).
+		WithRuntimeObjects(mockNode, cniNode).
 		Build()
 	wrapper := NewK8sWrapper(k8sClient, k8sClient, fakeClientSet.NewSimpleClientset().CoreV1(), context.Background())
 
@@ -279,12 +259,13 @@ func TestPatchCNINodeCheckpointPreservesExistingStatus(t *testing.T) {
 
 func TestPatchCNINodeCheckpointUsesCachedReaderOnHit(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
 
 	baseClient := fakeClient.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.CNINode{}).
-		WithRuntimeObjects(&v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
+		WithRuntimeObjects(mockNode, &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
 		Build()
 
 	cacheGetCalls := 0
@@ -292,6 +273,9 @@ func TestPatchCNINodeCheckpointUsesCachedReaderOnHit(t *testing.T) {
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
 			obj client.Object, opts ...client.GetOption,
 		) error {
+			if _, isNode := obj.(*v1.Node); isNode {
+				return c.Get(ctx, key, obj, opts...)
+			}
 			cacheGetCalls++
 			return c.Get(ctx, key, obj, opts...)
 		},
@@ -327,12 +311,13 @@ func TestPatchCNINodeCheckpointUsesCachedReaderOnHit(t *testing.T) {
 
 func TestPatchCNINodeCheckpointCreatesTrunkInterfaceWhenMissing(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
 
 	k8sClient := fakeClient.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.CNINode{}).
-		WithRuntimeObjects(&v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
+		WithRuntimeObjects(mockNode, &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
 		Build()
 	wrapper := NewK8sWrapper(k8sClient, k8sClient, fakeClientSet.NewSimpleClientset().CoreV1(), context.Background())
 
@@ -347,6 +332,7 @@ func TestPatchCNINodeCheckpointCreatesTrunkInterfaceWhenMissing(t *testing.T) {
 
 func TestPatchCNINodeCheckpointNoopWhenUnchanged(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
 
 	state := v1alpha1.NodeNetworkState{InstanceID: "i-00000000000000000"}
@@ -354,7 +340,7 @@ func TestPatchCNINodeCheckpointNoopWhenUnchanged(t *testing.T) {
 	k8sClient := fakeClient.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.CNINode{}).
-		WithRuntimeObjects(&v1alpha1.CNINode{
+		WithRuntimeObjects(mockNode, &v1alpha1.CNINode{
 			ObjectMeta: metav1.ObjectMeta{Name: nodeName},
 			Status: v1alpha1.CNINodeStatus{
 				NodeNetworkState: state.DeepCopy(),
@@ -402,12 +388,124 @@ func TestClearCNINodeCheckpointRemovesTheNetworkState(t *testing.T) {
 		Build()
 	wrapper := NewK8sWrapper(k8sClient, k8sClient, fakeClientSet.NewSimpleClientset().CoreV1(), context.Background())
 
-	assert.NoError(t, wrapper.ClearCNINodeCheckpoint(nodeName))
+	assert.NoError(t, wrapper.ClearCNINodeCheckpoint(nodeName, "i-00000000000000000"))
 
 	stored := &v1alpha1.CNINode{}
 	assert.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Name: nodeName}, stored))
 	assert.Nil(t, stored.Status.NodeNetworkState)
 	assert.Equal(t, trunkInterface, stored.Status.TrunkInterface)
+}
+
+func TestClearCheckpointRechecksInstanceOnConflict(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = v1alpha1.AddToScheme(scheme)
+	current := &v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+		Status:     v1alpha1.CNINodeStatus{NodeNetworkState: &v1alpha1.NodeNetworkState{InstanceID: "i-old"}},
+	}
+	base := fakeClient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(current).WithObjects(current).Build()
+	key := client.ObjectKeyFromObject(current)
+	attempts := 0
+	stale := interceptor.NewClient(base, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			attempts++
+			if attempts == 1 {
+				assert.NoError(t, base.Get(ctx, key, current))
+				current.Status.NodeNetworkState.InstanceID = "i-new"
+				assert.NoError(t, base.Status().Update(ctx, current))
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	wrapper := &k8sWrapper{cacheClient: stale, apiReader: base, context: ctx}
+	assert.NoError(t, wrapper.ClearCNINodeCheckpoint(nodeName, "i-old"))
+	assert.Equal(t, 1, attempts)
+	assert.NoError(t, base.Get(ctx, key, current))
+	assert.Equal(t, &v1alpha1.NodeNetworkState{InstanceID: "i-new"}, current.Status.NodeNetworkState)
+}
+
+// The Node informer can lag behind the API server for the whole retry budget: status updates of kubelet must not keep
+// the capacity unset, and a Node that took the name since must not get it.
+func TestAdvertiseCapacityWithLaggingNodeCache(t *testing.T) {
+	cached := mockNode.DeepCopy()
+	cached.UID, cached.ResourceVersion = "uid-old", "1"
+	for name, liveUID := range map[string]types.UID{"same Node": "uid-old", "replaced Node": "uid-new"} {
+		t.Run(name, func(t *testing.T) {
+			live := mockNode.DeepCopy()
+			live.UID = liveUID
+			base := fakeClient.NewClientBuilder().WithObjects(live).WithStatusSubresource(live).Build()
+			patches := 0
+			lagging := interceptor.NewClient(base, interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					cached.DeepCopyInto(obj.(*v1.Node))
+					return nil
+				},
+				SubResourcePatch: func(ctx context.Context, c client.Client, _ string, obj client.Object, patch client.Patch, _ ...client.SubResourcePatchOption) error {
+					patches++
+					data, err := patch.Data(obj)
+					require.NoError(t, err)
+					sent := metav1.PartialObjectMetadata{}
+					require.NoError(t, json.Unmarshal(data, &sent))
+					if sent.UID != "" && sent.UID != liveUID { // as the API server answers, which the fake client does not
+						return errors.NewInvalid(schema.GroupKind{Kind: "Node"}, nodeName, field.ErrorList{
+							field.Invalid(field.NewPath("metadata", "uid"), sent.UID, "field is immutable")})
+					}
+					return c.Status().Patch(ctx, obj, patch)
+				},
+			})
+			wrapper := &k8sWrapper{cacheClient: lagging, apiReader: base, context: t.Context()}
+			err := wrapper.AdvertiseCapacityIfNotSet(nodeName, "i-00000000000000000", mockResourceName, 9)
+			require.Equal(t, 1, patches)
+
+			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(live), live))
+			capacity := live.Status.Capacity[v1.ResourceName(mockResourceName)]
+			if liveUID == cached.UID {
+				require.NoError(t, err)
+				require.EqualValues(t, 9, capacity.Value())
+			} else {
+				require.True(t, errors.IsInvalid(err))
+				require.True(t, capacity.IsZero(), "the capacity went to the Node that reused the name")
+			}
+		})
+	}
+}
+
+// The CNINode can be replaced by another controller's between the caller's check and the read in AddFinalizers.
+func TestAddFinalizersSkipsAReplacement(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	examined := &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName, UID: "standard"}}
+	replacement := &v1alpha1.CNINode{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName, UID: "auto"},
+		Spec:       v1alpha1.CNINodeSpec{ManagedBy: v1alpha1.ManagedByEKSAutoMode},
+	}
+	base := fakeClient.NewClientBuilder().WithScheme(scheme).WithObjects(replacement).Build()
+	require.Error(t, NewDefaultFinalizerManager(base, zap.New()).
+		AddFinalizers(t.Context(), examined, config.NodeTerminationFinalizer))
+	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(replacement), replacement))
+	require.Empty(t, replacement.Finalizers)
+}
+
+func TestLateInitializationSkipsReplacement(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = v1alpha1.AddToScheme(scheme)
+	node := mockNode.DeepCopy()
+	node.UID = "uid-new"
+	node.Spec.ProviderID = "aws:///us-west-2a/i-new"
+	cni := &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName,
+		OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: nodeName, UID: node.UID}},
+	}}
+	base := fakeClient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cni).WithObjects(cni, node).Build()
+	wrapper := &k8sWrapper{cacheClient: base, apiReader: base, context: ctx}
+	assert.NoError(t, wrapper.AdvertiseCapacityIfNotSet(nodeName, "i-old", mockResourceName, 9))
+	assert.NoError(t, wrapper.PatchCNINodeCheckpoint(nodeName, v1alpha1.NodeNetworkState{InstanceID: "i-old"}, "eni-old"))
+	assert.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(node), node))
+	assert.NotContains(t, node.Status.Capacity, v1.ResourceName(mockResourceName))
+	assert.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(cni), cni))
+	assert.Empty(t, cni.Status)
 }
 
 // A real node deletion reaches the clear after the CNINode is gone, so it must cost one cache read, not retries.
@@ -429,7 +527,7 @@ func TestClearCNINodeCheckpointSkipsAMissingCNINode(t *testing.T) {
 		wrapper := &k8sWrapper{cacheClient: baseClient, apiReader: apiReader, context: context.Background()}
 		start := time.Now()
 
-		assert.NoError(t, wrapper.ClearCNINodeCheckpoint(nodeName))
+		assert.NoError(t, wrapper.ClearCNINodeCheckpoint(nodeName, "i-00000000000000000"))
 
 		assert.Zero(t, apiReaderGetCalls)
 		assert.Zero(t, time.Since(start), "the clear slept through NotFound retries")
@@ -438,19 +536,23 @@ func TestClearCNINodeCheckpointSkipsAMissingCNINode(t *testing.T) {
 
 func TestPatchCNINodeCheckpointFallsBackToAPIReaderOnCacheMiss(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
 
 	baseClient := fakeClient.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.CNINode{}).
-		WithRuntimeObjects(&v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
+		WithRuntimeObjects(mockNode, &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
 		Build()
 
 	cacheGetCalls := 0
 	cacheClient := interceptor.NewClient(baseClient, interceptor.Funcs{
-		Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey,
-			_ client.Object, _ ...client.GetOption,
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+			obj client.Object, opts ...client.GetOption,
 		) error {
+			if _, isNode := obj.(*v1.Node); isNode {
+				return c.Get(ctx, key, obj, opts...)
+			}
 			cacheGetCalls++
 			return errors.NewNotFound(schema.GroupResource{Resource: "cninodes"}, key.Name)
 		},
@@ -489,12 +591,13 @@ func TestPatchCNINodeCheckpointFallsBackToAPIReaderOnCacheMiss(t *testing.T) {
 
 func TestPatchCNINodeCheckpointFallsBackToAPIReaderOnConflict(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
 
 	baseClient := fakeClient.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.CNINode{}).
-		WithRuntimeObjects(&v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
+		WithRuntimeObjects(mockNode, &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
 		Build()
 
 	cacheGetCalls := 0
@@ -503,6 +606,9 @@ func TestPatchCNINodeCheckpointFallsBackToAPIReaderOnConflict(t *testing.T) {
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
 			obj client.Object, opts ...client.GetOption,
 		) error {
+			if _, isNode := obj.(*v1.Node); isNode {
+				return c.Get(ctx, key, obj, opts...)
+			}
 			cacheGetCalls++
 			return c.Get(ctx, key, obj, opts...)
 		},
@@ -557,12 +663,13 @@ func TestPatchCNINodeCheckpointFallsBackToAPIReaderOnConflict(t *testing.T) {
 
 func TestPatchCNINodeCheckpointRetriesTransientPatchFromCache(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
 
 	baseClient := fakeClient.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.CNINode{}).
-		WithRuntimeObjects(&v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
+		WithRuntimeObjects(mockNode, &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
 		Build()
 
 	cacheGetCalls := 0
@@ -571,6 +678,9 @@ func TestPatchCNINodeCheckpointRetriesTransientPatchFromCache(t *testing.T) {
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
 			obj client.Object, opts ...client.GetOption,
 		) error {
+			if _, isNode := obj.(*v1.Node); isNode {
+				return c.Get(ctx, key, obj, opts...)
+			}
 			cacheGetCalls++
 			return c.Get(ctx, key, obj, opts...)
 		},
@@ -616,13 +726,14 @@ func TestPatchCNINodeCheckpointRetriesTransientPatchFromCache(t *testing.T) {
 
 func TestPatchCNINodeCheckpointTransientFailureIsBounded(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
 
 	patchCalls := 0
 	k8sClient := fakeClient.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.CNINode{}).
-		WithRuntimeObjects(&v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
+		WithRuntimeObjects(mockNode, &v1alpha1.CNINode{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourcePatch: func(context.Context, client.Client, string,
 				client.Object, client.Patch, ...client.SubResourcePatchOption,
@@ -646,6 +757,7 @@ func TestPatchCNINodeCheckpointTransientFailureIsBounded(t *testing.T) {
 
 func TestPatchCNINodeCheckpointSkipsOtherManager(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
 
 	existingStatus := v1alpha1.CNINodeStatus{
@@ -658,7 +770,7 @@ func TestPatchCNINodeCheckpointSkipsOtherManager(t *testing.T) {
 	k8sClient := fakeClient.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.CNINode{}).
-		WithRuntimeObjects(&v1alpha1.CNINode{
+		WithRuntimeObjects(mockNode, &v1alpha1.CNINode{
 			ObjectMeta: metav1.ObjectMeta{Name: nodeName},
 			Spec: v1alpha1.CNINodeSpec{
 				ManagedBy: v1alpha1.ManagedByEKSAutoMode,

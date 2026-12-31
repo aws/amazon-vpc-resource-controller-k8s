@@ -142,15 +142,19 @@ var _ = Describe("[CANARY]CNINode test", Serial, Ordered, func() {
 		})
 	})
 
+	// Ordered before the removal spec, which terminates whichever instance the IP reuse specs left as the suite node.
+	// Without the flag they are not registered, so that focusing on them runs nothing, not even the suite setup.
+	if *allowInstanceReplacement {
+		Describe("when a new instance reuses the private IP of the suite node", Ordered, func() {
+			describeNodeNameReuse()
+		})
+	}
+
 	Describe("CNINode count verification on adding or removing node", func() {
 		Context("when existing node is removed", func() {
 			It("it should delete CNINode", func(ctx SpecContext) {
 				node := suiteNode()
-				Expect(frameWork.AutoScalingManager.TerminateInstanceInAutoScalingGroup(
-					ctx,
-					suiteNodeInstanceID,
-					true,
-				)).To(Succeed())
+				Expect(terminateSuiteInstance(ctx)).To(Succeed())
 				suiteNodeInstanceID = ""
 				Expect(waitTillNodeDeleted(ctx, node)).To(Succeed())
 				Expect(waitTillCNINodeDeleted(ctx, node)).To(Succeed())
@@ -309,12 +313,16 @@ func waitTillPodENICapacityPresent(ctx context.Context, node *v1.Node) error {
 	)
 }
 
+// nodeTerminationTimeout covers the lifecycle hook of a managed node group, which drains the node before its instance
+// terminates. That took up to 244 seconds.
+const nodeTerminationTimeout = 6 * time.Minute
+
 func waitTillNodeDeleted(ctx context.Context, node *v1.Node) error {
 	By(fmt.Sprintf("waiting for node %s to be deleted", node.Name))
 	return wait.PollUntilContextTimeout(
 		ctx,
 		testUtils.PollIntervalShort,
-		testUtils.ResourceCreationTimeout,
+		nodeTerminationTimeout,
 		true,
 		func(ctx context.Context) (bool, error) {
 			_, err := frameWork.NodeManager.GetNodeContext(ctx, node)

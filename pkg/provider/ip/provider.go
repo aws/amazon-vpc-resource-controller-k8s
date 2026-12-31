@@ -25,6 +25,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/condition"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	rcHealthz "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/healthz"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s/pod"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/pool"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/ip/eni"
@@ -59,7 +60,9 @@ type ipv4Provider struct {
 // ResourceProviderAndPool contains the instance's ENI manager and the resource pool
 type ResourceProviderAndPool struct {
 	// lock guards the struct
-	lock         sync.RWMutex
+	lock sync.RWMutex
+	// instance identifies the node registration that owns the pool; the same EC2 instance can register again
+	instance     ec2.EC2Instance
 	eniManager   eni.ENIManager
 	resourcePool pool.Pool
 	// capacity is stored so that it can be advertised when node is updated
@@ -104,7 +107,7 @@ func (p *ipv4Provider) InitResource(instance ec2.EC2Instance) error {
 		presentIPSet[ip] = struct{}{}
 	}
 
-	pods, err := p.apiWrapper.PodAPI.GetRunningPodsOnNode(nodeName)
+	pods, err := pod.RunningPodsOnNode(p.apiWrapper.PodAPI, nodeName, config.ResourceNameIPAddress)
 	if err != nil {
 		return err
 	}
@@ -174,7 +177,7 @@ func (p *ipv4Provider) InitResource(instance ec2.EC2Instance) error {
 		WithValues("node name", instance.Name()), secondaryIPWPConfig, podToResourceMap,
 		warmResources, instance.Name(), nodeCapacity, false)
 
-	p.putInstanceProviderAndPool(nodeName, resourcePool, eniManager, nodeCapacity, isPDEnabled)
+	p.putInstanceProviderAndPool(nodeName, instance, resourcePool, eniManager, nodeCapacity, isPDEnabled)
 
 	p.log.Info("initialized the resource provider for secondary ipv4 address",
 		"capacity", nodeCapacity, "node name", nodeName, "instance type",
@@ -187,14 +190,23 @@ func (p *ipv4Provider) InitResource(instance ec2.EC2Instance) error {
 	}
 
 	// Submit the async job to periodically process the delete queue
-	p.SubmitAsyncJob(worker.NewWarmProcessDeleteQueueJob(nodeName))
+	p.SubmitAsyncJob(worker.NewWarmProcessDeleteQueueJob(nodeName, resourcePool))
 	return nil
 }
 
 func (p *ipv4Provider) DeInitResource(instance ec2.EC2Instance) error {
 	nodeName := instance.Name()
-	p.deleteInstanceProviderAndPool(nodeName)
+	p.lock.Lock()
+	entry := p.instanceProviderAndPool[nodeName]
+	if entry == nil || entry.instance != instance {
+		p.lock.Unlock()
+		return nil
+	}
+	delete(p.instanceProviderAndPool, nodeName)
+	p.lock.Unlock()
 
+	// The pool's jobs take the provider lock, so it is released before the wait.
+	entry.resourcePool.Retire()
 	return nil
 }
 
@@ -206,6 +218,9 @@ func (p *ipv4Provider) UpdateResourceCapacity(instance ec2.EC2Instance) error {
 		return nil
 	}
 
+	if resourceProviderAndPool.instance != instance {
+		return nil
+	}
 	resourceProviderAndPool.lock.Lock()
 	defer resourceProviderAndPool.lock.Unlock()
 
@@ -255,7 +270,7 @@ func (p *ipv4Provider) UpdateResourceCapacity(instance ec2.EC2Instance) error {
 
 	capacity := resourceProviderAndPool.capacity
 
-	err = p.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instance.Name(), config.ResourceNameIPAddress, capacity)
+	err = p.apiWrapper.K8sAPI.AdvertiseCapacityIfNotSet(instance.Name(), instance.InstanceID(), config.ResourceNameIPAddress, capacity)
 	if err != nil {
 		return err
 	}
@@ -265,17 +280,12 @@ func (p *ipv4Provider) UpdateResourceCapacity(instance ec2.EC2Instance) error {
 	return nil
 }
 
-func (p *ipv4Provider) ProcessDeleteQueue(job *worker.WarmPoolJob) (ctrl.Result, error) {
-	resourceProviderAndPool, isPresent := p.getInstanceProviderAndPool(job.NodeName)
-	if !isPresent {
-		p.log.Info("forgetting the delete queue processing job", "node", job.NodeName)
-		return ctrl.Result{}, nil
-	}
+func (p *ipv4Provider) processDeleteQueue(resourcePool pool.Pool) (ctrl.Result, error) {
 	// TODO: For efficiency run only when required in next release
-	resourceProviderAndPool.resourcePool.ProcessCoolDownQueue()
+	resourcePool.ProcessCoolDownQueue()
 
 	// After the cool down queue is processed check if we need to do reconciliation
-	job = resourceProviderAndPool.resourcePool.ReconcilePool()
+	job := resourcePool.ReconcilePool()
 	if job.Operations != worker.OperationReconcileNotRequired {
 		p.SubmitAsyncJob(job)
 	}
@@ -297,28 +307,31 @@ func (p *ipv4Provider) ProcessAsyncJob(job interface{}) (ctrl.Result, error) {
 		return ctrl.Result{}, fmt.Errorf("invalid job type")
 	}
 
+	entry, found := p.getInstanceProviderAndPool(warmPoolJob.NodeName)
+	if !found || entry.resourcePool != warmPoolJob.Pool {
+		return ctrl.Result{}, nil
+	}
+	release, ok := entry.resourcePool.Use()
+	if !ok {
+		return ctrl.Result{}, nil
+	}
+	defer release()
+
 	switch warmPoolJob.Operations {
 	case worker.OperationCreate:
-		p.CreatePrivateIPv4AndUpdatePool(warmPoolJob)
+		p.createPrivateIPv4AndUpdatePool(entry, warmPoolJob)
 	case worker.OperationDeleted:
-		p.DeletePrivateIPv4AndUpdatePool(warmPoolJob)
+		p.deletePrivateIPv4AndUpdatePool(entry, warmPoolJob)
 	case worker.OperationReSyncPool:
-		p.ReSyncPool(warmPoolJob)
+		p.reSyncPool(entry, warmPoolJob)
 	case worker.OperationProcessDeleteQueue:
-		return p.ProcessDeleteQueue(warmPoolJob)
+		return p.processDeleteQueue(entry.resourcePool)
 	}
 
 	return ctrl.Result{}, nil
 }
 
-// CreatePrivateIPv4AndUpdatePool executes the Create IPv4 workflow by assigning the desired number of IPv4 address
-// provided in the warm pool job
-func (p *ipv4Provider) CreatePrivateIPv4AndUpdatePool(job *worker.WarmPoolJob) {
-	instanceResource, found := p.getInstanceProviderAndPool(job.NodeName)
-	if !found {
-		p.log.Error(utils.ErrNotFound, utils.ErrMsgProviderAndPoolNotFound, "node name", job.NodeName)
-		return
-	}
+func (p *ipv4Provider) createPrivateIPv4AndUpdatePool(instanceResource *ResourceProviderAndPool, job *worker.WarmPoolJob) {
 	didSucceed := true
 	ips, err := instanceResource.eniManager.CreateIPV4Resource(job.ResourceCount, config.ResourceTypeIPv4Address, p.apiWrapper.EC2API, p.log)
 	if err != nil {
@@ -329,13 +342,7 @@ func (p *ipv4Provider) CreatePrivateIPv4AndUpdatePool(job *worker.WarmPoolJob) {
 	p.updatePoolAndReconcileIfRequired(instanceResource.resourcePool, job, didSucceed)
 }
 
-func (p *ipv4Provider) ReSyncPool(job *worker.WarmPoolJob) {
-	providerAndPool, found := p.instanceProviderAndPool[job.NodeName]
-	if !found {
-		p.log.Error(utils.ErrNotFound, "node is not initialized", "node name", job.NodeName)
-		return
-	}
-
+func (p *ipv4Provider) reSyncPool(providerAndPool *ResourceProviderAndPool, job *worker.WarmPoolJob) {
 	ipV4Resources, err := providerAndPool.eniManager.InitResources(p.apiWrapper.EC2API)
 	if err != nil || ipV4Resources == nil {
 		p.log.Error(err, "failed to get init resources for the node", "node name", job.NodeName)
@@ -345,13 +352,7 @@ func (p *ipv4Provider) ReSyncPool(job *worker.WarmPoolJob) {
 	providerAndPool.resourcePool.ReSync(ipV4Resources.PrivateIPv4Addresses)
 }
 
-// DeletePrivateIPv4AndUpdatePool executes the Delete IPv4 workflow for the list of IPs provided in the warm pool job
-func (p *ipv4Provider) DeletePrivateIPv4AndUpdatePool(job *worker.WarmPoolJob) {
-	instanceResource, found := p.getInstanceProviderAndPool(job.NodeName)
-	if !found {
-		p.log.Error(utils.ErrNotFound, utils.ErrMsgProviderAndPoolNotFound, "node name", job.NodeName)
-		return
-	}
+func (p *ipv4Provider) deletePrivateIPv4AndUpdatePool(instanceResource *ResourceProviderAndPool, job *worker.WarmPoolJob) {
 	didSucceed := true
 	failedIPs, err := instanceResource.eniManager.DeleteIPV4Resource(job.Resources, config.ResourceTypeIPv4Address, p.apiWrapper.EC2API, p.log)
 	if err != nil {
@@ -376,12 +377,13 @@ func (p *ipv4Provider) updatePoolAndReconcileIfRequired(resourcePool pool.Pool, 
 }
 
 // putInstanceProviderAndPool stores the node's instance provider and pool to the cache
-func (p *ipv4Provider) putInstanceProviderAndPool(nodeName string, resourcePool pool.Pool, manager eni.ENIManager, capacity int,
+func (p *ipv4Provider) putInstanceProviderAndPool(nodeName string, instance ec2.EC2Instance, resourcePool pool.Pool, manager eni.ENIManager, capacity int,
 	isPrevPDEnabled bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
 	resource := &ResourceProviderAndPool{
+		instance:        instance,
 		eniManager:      manager,
 		resourcePool:    resourcePool,
 		capacity:        capacity,
@@ -398,14 +400,6 @@ func (p *ipv4Provider) getInstanceProviderAndPool(nodeName string) (*ResourcePro
 
 	resource, found := p.instanceProviderAndPool[nodeName]
 	return resource, found
-}
-
-// deleteInstanceProviderAndPool deletes the node's instance provider and pool from the cache
-func (p *ipv4Provider) deleteInstanceProviderAndPool(nodeName string) {
-	p.lock.Lock()
-	defer p.lock.Unlock()
-
-	delete(p.instanceProviderAndPool, nodeName)
 }
 
 // getCapacity returns the capacity based on the instance type and the instance os

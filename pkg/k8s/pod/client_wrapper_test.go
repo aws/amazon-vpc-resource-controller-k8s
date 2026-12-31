@@ -15,18 +15,23 @@ package pod
 
 import (
 	"context"
+	"maps"
 	"testing"
 
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	fakeClientSet "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeClient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 var (
@@ -78,6 +83,7 @@ func getMockPodAPIWithClient() (PodClientAPIWrapper, client.Client) {
 
 	runningPod = podTemplate.DeepCopy()
 	runningPod.Name = podName
+	runningPod.ResourceVersion = "17"
 	runningPod.Status.Phase = v1.PodRunning
 
 	completedPod = podTemplate.DeepCopy()
@@ -205,4 +211,83 @@ func TestPodAPI_GetPod_NotExists(t *testing.T) {
 
 	_, err := podAPI.GetPod(podNamespace, "not-exist")
 	assert.NotNil(t, err)
+}
+
+// The informer is empty, because the pod is read from the API server.
+func TestRemoveAnnotation(t *testing.T) {
+	withENI := map[string]string{oldAnnotation: oldAnnotation, config.ResourceNamePodENI: "eni"}
+	without := map[string]string{oldAnnotation: oldAnnotation}
+	for name, tc := range map[string]struct {
+		uid         types.UID // empty if the pod is gone
+		annotations map[string]string
+		want        map[string]string
+		patches     int
+	}{
+		"annotated":     {uid: podUid, annotations: withENI, want: without, patches: 2}, // the first one conflicts
+		"not annotated": {uid: podUid, annotations: without, want: without},
+		"recreated":     {uid: "recreated", annotations: withENI, want: withENI},
+		"gone":          {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			live := podTemplate.DeepCopy()
+			live.Name, live.UID, live.Annotations = podName, tc.uid, maps.Clone(tc.annotations)
+			builder, clientSet := fakeClient.NewClientBuilder(), fakeClientSet.NewSimpleClientset()
+			if tc.uid != "" {
+				builder.WithObjects(live)
+			}
+			k8sClient := builder.Build()
+			clientSet.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				current := &v1.Pod{}
+				return true, current, k8sClient.Get(context.Background(), client.ObjectKeyFromObject(live), current)
+			})
+			patches := 0
+			podAPI := NewPodAPIWrapper(cache.NewIndexer((&PodConverter{}).Indexer, NodeNameIndexer()),
+				interceptor.NewClient(k8sClient, interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if patches++; patches == 1 {
+							changed := &v1.Pod{}
+							assert.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), changed))
+							changed.Labels = map[string]string{"changed": "true"}
+							assert.NoError(t, c.Update(ctx, changed))
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				}), clientSet.CoreV1())
+
+			assert.NoError(t, podAPI.RemoveAnnotation(podNamespace, podName, podUid, config.ResourceNamePodENI))
+			assert.Equal(t, tc.patches, patches)
+			actual := &v1.Pod{}
+			err := k8sClient.Get(context.Background(), client.ObjectKeyFromObject(live), actual)
+			assert.Equal(t, tc.uid == "", apierrors.IsNotFound(err))
+			assert.Equal(t, tc.want, actual.Annotations)
+		})
+	}
+}
+
+func TestAnnotatePodWithStaleInformer(t *testing.T) {
+	for _, uid := range []types.UID{podUid, "replacement"} {
+		t.Run(string(uid), func(t *testing.T) {
+			converter := PodConverter{}
+			store := cache.NewIndexer(converter.Indexer, NodeNameIndexer())
+			cached := podTemplate.DeepCopy()
+			cached.Name, cached.ResourceVersion = podName, "17"
+			assert.NoError(t, store.Add(converter.StripDownPod(cached)))
+			current := cached.DeepCopy()
+			current.UID, current.ResourceVersion = uid, "18"
+			server := fakeClient.NewClientBuilder().WithObjects(current).Build()
+			podAPI := NewPodAPIWrapper(store, server, fakeClientSet.NewSimpleClientset(current).CoreV1())
+
+			err := podAPI.AnnotatePod(podNamespace, podName, podUid, newAnnotation, newAnnotationValue)
+			assert.NoError(t, server.Get(t.Context(), client.ObjectKeyFromObject(current), current))
+			assert.Equal(t, oldAnnotation, current.Annotations[oldAnnotation])
+			if uid == podUid {
+				assert.NoError(t, err)
+				assert.Equal(t, newAnnotationValue, current.Annotations[newAnnotation])
+			} else {
+				assert.Error(t, err)
+				assert.Equal(t, uid, current.UID)
+				assert.NotContains(t, current.Annotations, newAnnotation)
+			}
+		})
+	}
 }

@@ -131,6 +131,10 @@ func (e *ErrInitResources) Error() string {
 	return fmt.Sprintf("%s: %v", e.Message, e.Err)
 }
 
+func (e *ErrInitResources) Unwrap() error {
+	return e.Err
+}
+
 type Node interface {
 	InitResources(resourceManager resource.ResourceManager) error
 	DeleteResources(resourceManager resource.ResourceManager) error
@@ -348,6 +352,12 @@ func (n *node) DeleteResources(resourceManager resource.ResourceManager) error {
 	n.lock.Lock()
 	defer n.lock.Unlock()
 
+	// A failed Init releases what it created, so a node that is not ready holds nothing. Its instance type can be
+	// unknown, and the providers would report that as unsupported on the Node that has the name now.
+	if !n.ready {
+		return nil
+	}
+
 	// Mark the node as not ready to prevent processing for any further pod events
 	n.ready = false
 
@@ -387,10 +397,9 @@ func (n *node) IsManaged() bool {
 	return n.managed
 }
 
+// GetNodeInstanceID returns the instance ID without the node lock, as the instance and its ID never change after the
+// node is created. The node manager reads it under its own lock, which must not wait for a node Init or Update.
 func (n *node) GetNodeInstanceID() string {
-	n.lock.RLock()
-	defer n.lock.RUnlock()
-
 	return n.instance.InstanceID()
 }
 

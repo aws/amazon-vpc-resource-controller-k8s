@@ -99,15 +99,6 @@ func TestNewIPv4PrefixProvider_getCapacity(t *testing.T) {
 	assert.Equal(t, 15, capacityLinux)
 }
 
-// TestNewIPv4PrefixProvider_deleteInstanceProviderAndPool tests that the ResourcePoolAndProvider for given node is removed from
-// cache after calling the API
-func TestNewIPv4PrefixProvider_deleteInstanceProviderAndPool(t *testing.T) {
-	prefixProvider := getMockIPv4PrefixProvider()
-	prefixProvider.instanceProviderAndPool[nodeName] = &ResourceProviderAndPool{}
-	prefixProvider.deleteInstanceProviderAndPool(nodeName)
-	assert.NotContains(t, prefixProvider.instanceProviderAndPool, nodeName)
-}
-
 // TestNewIPv4PrefixProvider_getInstanceProviderAndPool tests if the resource pool and provider is present in cache
 func TestNewIPv4PrefixProvider_getInstanceProviderAndPool(t *testing.T) {
 	prefixProvider := getMockIPv4PrefixProvider()
@@ -128,7 +119,7 @@ func TestIpv4PrefixProvider_putInstanceProviderAndPool(t *testing.T) {
 	mockManager := mock_eni.NewMockENIManager(ctrl)
 
 	prefixProvider := getMockIPv4PrefixProvider()
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, true)
+	prefixProvider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, true)
 
 	assert.Equal(t, &ResourceProviderAndPool{resourcePool: mockPool, eniManager: mockManager, capacity: nodeCapacity, isPrevPDEnabled: true},
 		prefixProvider.instanceProviderAndPool[nodeName])
@@ -178,8 +169,9 @@ func TestIpv4PrefixProvider_DeleteIPv4PrefixAndUpdatePool(t *testing.T) {
 
 	provider := getMockIPv4PrefixProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
-	provider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, true)
+	provider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, true)
 	resourcesToDelete := []string{prefix1, prefix2}
 
 	deleteJob := &worker.WarmPoolJob{
@@ -187,6 +179,7 @@ func TestIpv4PrefixProvider_DeleteIPv4PrefixAndUpdatePool(t *testing.T) {
 		Resources:     resourcesToDelete,
 		ResourceCount: 2,
 		NodeName:      nodeName,
+		Pool:          mockPool,
 	}
 
 	mockManager.EXPECT().DeleteIPV4Resource(resourcesToDelete, config.ResourceTypeIPv4Prefix, nil, gomock.Any()).Return([]string{}, nil)
@@ -195,9 +188,10 @@ func TestIpv4PrefixProvider_DeleteIPv4PrefixAndUpdatePool(t *testing.T) {
 		Resources:     []string{},
 		ResourceCount: 2,
 		NodeName:      nodeName,
+		Pool:          mockPool,
 	}, true, true).Return(false)
 
-	provider.DeleteIPv4PrefixAndUpdatePool(deleteJob)
+	provider.ProcessAsyncJob(deleteJob)
 }
 
 // TestIpv4PrefixProvider_DeletePrivateIPv4AndUpdatePool_SomeResourceFail tests if some resource fail to delete those resources
@@ -208,8 +202,9 @@ func TestIpv4PrefixProvider_DeletePrivateIPv4AndUpdatePool_SomeResourceFail(t *t
 
 	prefixProvider := getMockIPv4PrefixProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, true)
+	prefixProvider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, true)
 	resourcesToDelete := []string{prefix1, prefix2}
 	failedResources := []string{prefix2}
 
@@ -218,6 +213,7 @@ func TestIpv4PrefixProvider_DeletePrivateIPv4AndUpdatePool_SomeResourceFail(t *t
 		Resources:     resourcesToDelete,
 		ResourceCount: 2,
 		NodeName:      nodeName,
+		Pool:          mockPool,
 	}
 
 	mockManager.EXPECT().DeleteIPV4Resource(resourcesToDelete, config.ResourceTypeIPv4Prefix, nil, gomock.Any()).Return(failedResources, nil)
@@ -226,9 +222,10 @@ func TestIpv4PrefixProvider_DeletePrivateIPv4AndUpdatePool_SomeResourceFail(t *t
 		Resources:     failedResources,
 		ResourceCount: 2,
 		NodeName:      nodeName,
+		Pool:          mockPool,
 	}, true, true).Return(false)
 
-	prefixProvider.DeleteIPv4PrefixAndUpdatePool(&deleteJob)
+	prefixProvider.ProcessAsyncJob(&deleteJob)
 }
 
 // TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool tests if resources are created then the job object is updated
@@ -239,8 +236,9 @@ func TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool(t *testing.T) {
 
 	prefixProvider := getMockIPv4PrefixProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, true)
+	prefixProvider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, true)
 	createdResources := []string{prefix1, prefix2}
 
 	createJob := &worker.WarmPoolJob{
@@ -248,6 +246,7 @@ func TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool(t *testing.T) {
 		Resources:     []string{},
 		ResourceCount: 2,
 		NodeName:      nodeName,
+		Pool:          mockPool,
 	}
 
 	mockManager.EXPECT().CreateIPV4Resource(2, config.ResourceTypeIPv4Prefix, nil, gomock.Any()).Return(createdResources, nil)
@@ -256,9 +255,10 @@ func TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool(t *testing.T) {
 		Resources:     createdResources,
 		ResourceCount: 2,
 		NodeName:      nodeName,
+		Pool:          mockPool,
 	}, true, true).Return(false)
 
-	prefixProvider.CreateIPv4PrefixAndUpdatePool(createJob)
+	prefixProvider.ProcessAsyncJob(createJob)
 }
 
 // TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool_Fail tests that if some create fails then the pool is
@@ -271,8 +271,9 @@ func TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool_Fail(t *testing.T) {
 	prefixProvider := ipv4PrefixProvider{instanceProviderAndPool: map[string]*ResourceProviderAndPool{}, workerPool: mockWorker,
 		log: zap.New(zap.UseDevMode(true)).WithName("prefix provider")}
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, true)
+	prefixProvider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, true)
 	createdResources := []string{prefix1, prefix2}
 
 	createJob := &worker.WarmPoolJob{
@@ -280,6 +281,7 @@ func TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool_Fail(t *testing.T) {
 		Resources:     []string{},
 		ResourceCount: 3,
 		NodeName:      nodeName,
+		Pool:          mockPool,
 	}
 
 	mockManager.EXPECT().CreateIPV4Resource(3, config.ResourceTypeIPv4Prefix, nil, gomock.Any()).Return(createdResources,
@@ -289,13 +291,14 @@ func TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool_Fail(t *testing.T) {
 		Resources:     createdResources,
 		ResourceCount: 3,
 		NodeName:      nodeName,
+		Pool:          mockPool,
 	}, false, true).Return(true)
 
 	job := &worker.WarmPoolJob{Operations: worker.OperationCreate}
 	mockPool.EXPECT().ReconcilePool().Return(job)
 	mockWorker.EXPECT().SubmitJob(job)
 
-	prefixProvider.CreateIPv4PrefixAndUpdatePool(createJob)
+	prefixProvider.ProcessAsyncJob(createJob)
 }
 
 // TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool_Fail_InsufficientCidrBlocks tests that if some create fails then the pool is
@@ -305,6 +308,7 @@ func TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool_Fail_InsufficientCidrB
 	defer ctrl.Finish()
 
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
 	mockK8sWrapper := mock_k8s.NewMockK8sWrapper(ctrl)
 
@@ -312,7 +316,7 @@ func TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool_Fail_InsufficientCidrB
 		instanceProviderAndPool: map[string]*ResourceProviderAndPool{},
 		log:                     zap.New(zap.UseDevMode(true)).WithName("prefix provider")}
 
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, true)
+	prefixProvider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, true)
 	createdResources := []string{prefix1, prefix2}
 
 	createJob := &worker.WarmPoolJob{
@@ -320,6 +324,7 @@ func TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool_Fail_InsufficientCidrB
 		Resources:     []string{},
 		ResourceCount: 3,
 		NodeName:      nodeName,
+		Pool:          mockPool,
 	}
 
 	mockManager.EXPECT().CreateIPV4Resource(3, config.ResourceTypeIPv4Prefix, nil, gomock.Any()).Return(createdResources,
@@ -332,11 +337,12 @@ func TestIPv4PrefixProvider_CreateIPv4PrefixAndUpdatePool_Fail_InsufficientCidrB
 		Resources:     createdResources,
 		ResourceCount: 3,
 		NodeName:      nodeName,
+		Pool:          mockPool,
 	}, true, false).Return(false)
 
 	mockK8sWrapper.EXPECT().GetNode(nodeName).Return(node, nil).Times(1)
 	mockK8sWrapper.EXPECT().BroadcastEvent(node, utils.InsufficientCidrBlocksReason, utils.ErrInsufficientCidrBlocks.Error(), v1.EventTypeWarning).Times(1)
-	prefixProvider.CreateIPv4PrefixAndUpdatePool(createJob)
+	prefixProvider.ProcessAsyncJob(createJob)
 }
 
 // TestIPv4PrefixProvider_ReSyncPool
@@ -346,24 +352,26 @@ func TestIPv4PrefixProvider_ReSyncPool(t *testing.T) {
 
 	prefixProvider := getMockIPv4PrefixProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
+	mockPool.EXPECT().Use().Return(func() {}, true).Times(2)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, true)
+	prefixProvider.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, true)
 	resources := []string{prefix1, prefix2}
 
 	reSyncJob := &worker.WarmPoolJob{
 		Operations: worker.OperationReSyncPool,
 		NodeName:   nodeName,
+		Pool:       mockPool,
 	}
 
 	// When error occurs, pool should not be re-synced
 	mockManager.EXPECT().InitResources(prefixProvider.apiWrapper.EC2API).Return(nil, fmt.Errorf(""))
-	prefixProvider.ReSyncPool(reSyncJob)
+	prefixProvider.ProcessAsyncJob(reSyncJob)
 
 	// When no error occurs, pool should be re-synced
 	ipV4Resources := &eni.IPv4Resource{IPv4Prefixes: resources}
 	mockManager.EXPECT().InitResources(prefixProvider.apiWrapper.EC2API).Return(ipV4Resources, nil)
 	mockPool.EXPECT().ReSync(resources)
-	prefixProvider.ReSyncPool(reSyncJob)
+	prefixProvider.ProcessAsyncJob(reSyncJob)
 }
 
 // TestIPv4PrefixProvider_SubmitAsyncJob tests that the job is submitted to the worker on calling SubmitAsyncJob
@@ -401,7 +409,7 @@ func TestIPv4PrefixProvider_UpdateResourceCapacity_FromFromIPToPD(t *testing.T) 
 		mockK8sWrapper.EXPECT().GetConfigMap(config.VpcCniConfigMapName, config.KubeSystemNamespace).Return(c, nil)
 		mockPool := mock_pool.NewMockPool(ctrl)
 		mockManager := mock_eni.NewMockENIManager(ctrl)
-		prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, true)
+		prefixProvider.putInstanceProviderAndPool(nodeName, mockInstance, mockPool, mockManager, nodeCapacity, true)
 		mockConditions.EXPECT().IsWindowsPrefixDelegationEnabled().Return(true)
 
 		job := &worker.WarmPoolJob{Operations: worker.OperationCreate}
@@ -411,7 +419,8 @@ func TestIPv4PrefixProvider_UpdateResourceCapacity_FromFromIPToPD(t *testing.T) 
 		mockInstance.EXPECT().Name().Return(nodeName).Times(2)
 		mockInstance.EXPECT().Type().Return(instanceType)
 		mockInstance.EXPECT().Os().Return(config.OSWindows)
-		mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(nodeName, config.ResourceNameIPAddress, 224).Return(nil)
+		mockInstance.EXPECT().InstanceID().Return("i-current")
+		mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(nodeName, "i-current", config.ResourceNameIPAddress, 224).Return(nil)
 
 		err := prefixProvider.UpdateResourceCapacity(mockInstance)
 		assert.NoError(t, err)
@@ -433,7 +442,7 @@ func TestIPv4PrefixProvider_UpdateResourceCapacity_FromFromPDToIP(t *testing.T) 
 
 	mockPool := mock_pool.NewMockPool(ctrl)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, true)
+	prefixProvider.putInstanceProviderAndPool(nodeName, mockInstance, mockPool, mockManager, nodeCapacity, true)
 	mockConditions.EXPECT().IsWindowsPrefixDelegationEnabled().Return(false)
 
 	job := &worker.WarmPoolJob{Operations: worker.OperationDeleted}
@@ -461,7 +470,7 @@ func TestIPv4PrefixProvider_UpdateResourceCapacity_FromPDToPD(t *testing.T) {
 
 	mockPool := mock_pool.NewMockPool(ctrl)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, true)
+	prefixProvider.putInstanceProviderAndPool(nodeName, mockInstance, mockPool, mockManager, nodeCapacity, true)
 
 	for _, c := range []*v1.ConfigMap{vpcCNIConfig, vpcCNIConfigWindows} {
 		mockConditions.EXPECT().IsWindowsPrefixDelegationEnabled().Return(true)
@@ -474,7 +483,8 @@ func TestIPv4PrefixProvider_UpdateResourceCapacity_FromPDToPD(t *testing.T) {
 		mockInstance.EXPECT().Name().Return(nodeName).Times(2)
 		mockInstance.EXPECT().Type().Return(instanceType)
 		mockInstance.EXPECT().Os().Return(config.OSWindows)
-		mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(nodeName, config.ResourceNameIPAddress, 224).Return(nil)
+		mockInstance.EXPECT().InstanceID().Return("i-current")
+		mockK8sWrapper.EXPECT().AdvertiseCapacityIfNotSet(nodeName, "i-current", config.ResourceNameIPAddress, 224).Return(nil)
 
 		err := prefixProvider.UpdateResourceCapacity(mockInstance)
 		assert.NoError(t, err)
@@ -496,7 +506,7 @@ func TestIPv4PrefixProvider_UpdateResourceCapacity_FromIPToIP(t *testing.T) {
 	mockPool := mock_pool.NewMockPool(ctrl)
 	mockManager := mock_eni.NewMockENIManager(ctrl)
 	mockInstance.EXPECT().Name().Return(nodeName).Times(1)
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, mockManager, nodeCapacity, false)
+	prefixProvider.putInstanceProviderAndPool(nodeName, mockInstance, mockPool, mockManager, nodeCapacity, false)
 	mockConditions.EXPECT().IsWindowsPrefixDelegationEnabled().Return(false)
 
 	err := prefixProvider.UpdateResourceCapacity(mockInstance)
@@ -510,7 +520,7 @@ func TestIpv4PrefixProvider_GetPool(t *testing.T) {
 
 	prefixProvider := getMockIPv4PrefixProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, nil, nodeCapacity, true)
+	prefixProvider.putInstanceProviderAndPool(nodeName, nil, mockPool, nil, nodeCapacity, true)
 
 	pool, found := prefixProvider.GetPool(nodeName)
 	assert.True(t, found)
@@ -524,7 +534,7 @@ func TestIpv4PrefixProvider_Introspect(t *testing.T) {
 
 	prefixProvider := getMockIPv4PrefixProvider()
 	mockPool := mock_pool.NewMockPool(ctrl)
-	prefixProvider.putInstanceProviderAndPool(nodeName, mockPool, nil, nodeCapacity, true)
+	prefixProvider.putInstanceProviderAndPool(nodeName, nil, mockPool, nil, nodeCapacity, true)
 	expectedResp := pool.IntrospectResponse{}
 
 	mockPool.EXPECT().Introspect().Return(expectedResp)
@@ -634,4 +644,44 @@ func TestIsInstanceSupported_NotFound(t *testing.T) {
 	mockK8sWrapper.EXPECT().BroadcastEvent(node, "Unsupported", gomock.Any(), v1.EventTypeWarning).Times(1)
 
 	assert.Equal(t, false, prefixProvider.IsInstanceSupported(mockInstance))
+}
+
+// A job of a pool that was retired after the job looked it up does nothing, and teardown retires the pool.
+func TestPoolIsRetiredWithItsRegistration(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockPool, instance := mock_pool.NewMockPool(ctrl), mock_ec2.NewMockEC2Instance(ctrl)
+	instance.EXPECT().Name().Return(nodeName)
+	p := getMockIPv4PrefixProvider()
+	p.putInstanceProviderAndPool(nodeName, instance, mockPool, nil, nodeCapacity, false)
+
+	mockPool.EXPECT().Use().Return(nil, false)
+	_, err := p.ProcessAsyncJob(&worker.WarmPoolJob{Pool: mockPool, NodeName: nodeName, Operations: worker.OperationProcessDeleteQueue})
+	assert.NoError(t, err)
+
+	mockPool.EXPECT().Retire().Do(func() {
+		_, found := p.GetPool(nodeName) // also proves that the provider lock is free for the jobs Retire waits for
+		assert.False(t, found)
+	})
+	assert.NoError(t, p.DeInitResource(instance))
+}
+
+// The job holds the pool while it changes the instance in EC2, and until the pool has the result.
+func TestPoolIsUsedDuringTheEC2Call(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockPool, mockManager := mock_pool.NewMockPool(ctrl), mock_eni.NewMockENIManager(ctrl)
+	p := getMockIPv4PrefixProvider()
+	p.putInstanceProviderAndPool(nodeName, nil, mockPool, mockManager, nodeCapacity, false)
+	inUse := false
+	mockPool.EXPECT().Use().DoAndReturn(func() (func(), bool) {
+		inUse = true
+		return func() { inUse = false }, true
+	})
+	mockManager.EXPECT().DeleteIPV4Resource(gomock.Any(), config.ResourceTypeIPv4Prefix, gomock.Any(), gomock.Any()).
+		Do(func(_, _, _, _ interface{}) { assert.True(t, inUse) }).Return(nil, nil)
+	mockPool.EXPECT().UpdatePool(gomock.Any(), true, gomock.Any()).
+		Do(func(_, _, _ interface{}) { assert.True(t, inUse) }).Return(false)
+
+	_, err := p.ProcessAsyncJob(&worker.WarmPoolJob{Pool: mockPool, NodeName: nodeName, Operations: worker.OperationDeleted})
+	assert.NoError(t, err)
+	assert.False(t, inUse)
 }
