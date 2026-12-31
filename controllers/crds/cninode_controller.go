@@ -85,8 +85,7 @@ type CNINodeReconciler struct {
 	handoffs sync.Map
 }
 
-// cniNodeHandoff carries the spec of a finalized CNINode over to the one recreated for the same Node, because older
-// agents publish their features only once.
+// cniNodeHandoff carries the spec of a finalized CNINode over to the one recreated for the same Node
 type cniNodeHandoff struct {
 	nodeUID types.UID
 	spec    v1alpha1.CNINodeSpec
@@ -182,8 +181,8 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if cniNode.DeletionTimestamp.IsZero() {
 		if nodeFound && utils.OwnedByReplacedNode(cniNode.OwnerReferences, node) {
-			// Older aws-node versions can publish features just once at startup.
 			takenOver := cniNode.DeepCopy()
+			takenOver.Spec = specFor(node, cniNode)
 			for i := range takenOver.OwnerReferences {
 				if takenOver.OwnerReferences[i].Kind == "Node" && takenOver.OwnerReferences[i].Name == node.Name {
 					takenOver.OwnerReferences[i].UID = node.UID
@@ -250,11 +249,10 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	hadFinalizer := slices.Contains(cniNode.Finalizers, config.NodeTerminationFinalizer)
 	// A new leader can find the CNINode of an unchanged Node without our finalizer, held by another one. A Node that
 	// registered since must not get the spec then.
-	owned := slices.ContainsFunc(cniNode.OwnerReferences, func(owner metav1.OwnerReference) bool { return owner.UID == node.UID })
-	if nodeFound && (hadFinalizer || owned) {
+	if nodeFound && (hadFinalizer || ownedBy(node, cniNode)) {
 		// Saved first, because the response to the patch can be lost. It is a copy, because RemoveFinalizers reads the
 		// object again and can find another one.
-		r.handoffs.Store(req.Name, cniNodeHandoff{nodeUID: node.UID, spec: *cniNode.Spec.DeepCopy()})
+		r.handoffs.Store(req.Name, cniNodeHandoff{nodeUID: node.UID, spec: specFor(node, cniNode)})
 	}
 	if err := r.finalizerManager.RemoveFinalizers(ctx, cniNode, config.NodeTerminationFinalizer); err != nil {
 		return ctrl.Result{}, err
@@ -264,6 +262,22 @@ func (r *CNINodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	// The CNINode watch reports when the object is gone, and it is recreated then.
 	return ctrl.Result{}, nil
+}
+
+func ownedBy(node *v1.Node, cniNode *v1alpha1.CNINode) bool {
+	return slices.ContainsFunc(cniNode.OwnerReferences, func(owner metav1.OwnerReference) bool { return owner.UID == node.UID })
+}
+
+// specFor returns a copy of the CNINode's spec for the Node. Features belong to the agent of the instance that wrote
+// them, so a Node that does not own the CNINode yet gets none from another instance, which the checkpoint names. The
+// features are kept if either instance is unknown, because an older agent of the same instance publishes them only once.
+func specFor(node *v1.Node, cniNode *v1alpha1.CNINode) v1alpha1.CNINodeSpec {
+	spec := *cniNode.Spec.DeepCopy()
+	checkpoint, instanceID := cniNode.Status.NodeNetworkState, utils.GetNodeInstanceID(node)
+	if checkpoint != nil && instanceID != "" && checkpoint.InstanceID != instanceID && !ownedBy(node, cniNode) {
+		spec.Features = nil
+	}
+	return spec
 }
 
 // standardNodeJoined admits the event of a standard Node that is new under its name

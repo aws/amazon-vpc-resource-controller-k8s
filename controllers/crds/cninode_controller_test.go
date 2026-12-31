@@ -3,16 +3,21 @@ package crds
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 	mock_api "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/aws/ec2/api"
 	mock_cleanup "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/aws/ec2/api/cleanup"
 	mock_k8s "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/k8s"
+	mock_worker "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/worker"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/api"
 	ec2API "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2/api"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2/api/cleanup"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/healthz"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/node/manager"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
@@ -509,6 +514,83 @@ func TestCNINodeReconcile_LiveNodeKeepsTheSpec(t *testing.T) {
 	reconcileCNINode(t, r)
 	reconcileCNINode(t, r)
 	require.NotEmpty(t, recreatedFeatures(t, r))
+}
+
+// Security groups for pods can be off on the new instance, and its agent never removes a feature it did not publish.
+func TestCNINodeReconcile_FeaturesStayWithTheirInstance(t *testing.T) {
+	const current = "aws:///us-west-2a/i-current"
+	for name, tc := range map[string]struct {
+		providerID string
+		owner      types.UID
+		checkpoint *v1alpha1.NodeNetworkState
+		want       bool
+	}{
+		"another instance": {current, "uid-replaced", &v1alpha1.NodeNetworkState{InstanceID: "i-replaced"}, false},
+		"same instance":    {current, "uid-replaced", &v1alpha1.NodeNetworkState{InstanceID: "i-current"}, true},
+		"no checkpoint":    {current, "uid-replaced", nil, true},
+		"no provider ID":   {"", "uid-replaced", &v1alpha1.NodeNetworkState{InstanceID: "i-replaced"}, true},
+		// The checkpoint still names the old instance until the trunk of the new one exists.
+		"already taken over": {current, "uid-current", &v1alpha1.NodeNetworkState{InstanceID: "i-replaced"}, true},
+	} {
+		for _, deleted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, deleted %t", name, deleted), func(t *testing.T) {
+				node := nodeWithUID("uid-current")
+				node.Spec.ProviderID = tc.providerID
+				cniNode := &v1alpha1.CNINode{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: mockName, Finalizers: []string{config.NodeTerminationFinalizer},
+						OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: mockName, UID: tc.owner}},
+					},
+					Spec: v1alpha1.CNINodeSpec{
+						Features: []v1alpha1.Feature{{Name: v1alpha1.SecurityGroupsForPods}},
+						Tags:     map[string]string{"team": "networking"},
+					},
+					Status: v1alpha1.CNINodeStatus{NodeNetworkState: tc.checkpoint},
+				}
+				r := &NewCNINodeMock(gomock.NewController(t), node, cniNode).Reconciler
+				r.finalizerManager = k8s.NewDefaultFinalizerManager(r.Client, r.log)
+				if deleted {
+					require.NoError(t, r.Delete(t.Context(), cniNode))
+				}
+				reconcileCNINode(t, r)
+				reconcileCNINode(t, r)
+
+				require.Equal(t, tc.want, len(recreatedFeatures(t, r)) > 0)
+				if tc.providerID != "" {
+					require.Equal(t, tc.want, managedByNodeManager(t, r))
+				}
+				actual := &v1alpha1.CNINode{}
+				require.NoError(t, r.Get(t.Context(), reconcileRequest.NamespacedName, actual))
+				require.Equal(t, node.UID, actual.OwnerReferences[0].UID)
+				require.Equal(t, "networking", actual.Spec.Tags["team"])
+			})
+		}
+	}
+}
+
+// managedByNodeManager reports whether the node manager selects the Node, which gives it a trunk
+func managedByNodeManager(t *testing.T, r *CNINodeReconciler) bool {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	k8sAPI := mock_k8s.NewMockK8sWrapper(ctrl)
+	k8sAPI.EXPECT().GetNode(mockName).DoAndReturn(func(name string) (*corev1.Node, error) {
+		node := &corev1.Node{}
+		return node, r.Get(t.Context(), types.NamespacedName{Name: name}, node)
+	}).AnyTimes()
+	k8sAPI.EXPECT().GetCNINode(gomock.Any()).DoAndReturn(func(name types.NamespacedName) (*v1alpha1.CNINode, error) {
+		cniNode := &v1alpha1.CNINode{}
+		return cniNode, r.Get(t.Context(), name, cniNode)
+	}).AnyTimes()
+	worker := mock_worker.NewMockWorker(ctrl)
+	worker.EXPECT().StartWorkerPool(gomock.Any()).Return(nil)
+	worker.EXPECT().SubmitJob(gomock.Any()).AnyTimes()
+	nodes, err := manager.NewNodeManager(zap.New(), nil, api.Wrapper{K8sAPI: k8sAPI}, worker, nil, mockClusterName, "",
+		healthz.NewHealthzHandler(5))
+	require.NoError(t, err)
+	require.NoError(t, nodes.AddNode(mockName))
+	node, found := nodes.GetNode(mockName)
+	require.True(t, found)
+	return node.IsManaged()
 }
 
 // The finalizer manager reads the CNINode again and can find the one of another controller.

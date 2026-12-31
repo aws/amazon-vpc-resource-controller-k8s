@@ -200,7 +200,7 @@ func describeNodeNameReuse() {
 			releaseCNINodeHold(ctx)
 		}
 
-		By("verifying the new CNINode belongs to the new node and keeps the Security Groups for Pods feature")
+		By("verifying the new CNINode belongs to the new node and its agent publishes the Security Groups for Pods feature")
 		Eventually(func(g Gomega) {
 			cniNode, err := frameWork.NodeManager.GetCNINodeContext(ctx, newNode)
 			g.Expect(err).ToNot(HaveOccurred())

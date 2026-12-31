@@ -41,7 +41,7 @@ The first and the third one need an `aws-node` version that publishes its featur
    After the first IP reuse and the cleanup delay, a pod must get a branch ENI on the new instance's trunk.
 3. **CNINode still being deleted.**
    The old CNINode is held during the second IP reuse.
-   The new one must belong to the new Node and keep the Security Groups for Pods feature.
+   The new one must belong to the new Node, and the agent of the new instance must publish the Security Groups for Pods feature on it.
 4. **CNINode deleted alone.**
    The recreated CNINode must keep the features, tags and manager of the same Node.
 
@@ -67,14 +67,21 @@ Delete the pod.
 On IPv6, new pods can wait up to 90 seconds for a branch ENI after the same instance registers again.
 Running pods keep theirs.
 
-The following limits apply to `aws-node` versions that publish their features only at startup.
-The controller carries the features over to the new CNINode only if the Node exists when the controller releases the old one, and only in the memory of the current leader.
-In these cases the node loses Security Groups for Pods, until `aws-node` is upgraded or restarted:
+The features on a CNINode belong to the agent of the instance that wrote them.
+A new instance under the same name does not get those of the old one, if the checkpoint in the CNINode status names the old instance.
+Without a checkpoint, or while the new Node has no provider ID, the controller keeps them, and the new instance can get a trunk that it does not use.
+
+The following limits apply to `aws-node` versions that publish a feature only at startup.
+Up to v1.23.4 this is true for all features on IPv6, and for custom networking on IPv4.
+For the same instance, the controller carries the features over to the new CNINode only if the Node exists when the controller releases the old one, and only in the memory of the current leader.
+In these cases the node loses the feature, until `aws-node` is upgraded or restarted:
 
 - The same instance registers again, and its CNINode was deleted while no Node existed.
 - Another finalizer holds the old CNINode until a new instance has the name.
   Its `aws-node` can see the features on the old CNINode and then not write them again.
 - The leader changes between deletion and recreation of the CNINode.
+- The `aws-node` of a new instance starts before the controller has taken over the old CNINode, for example because no controller is running.
+  The controller then also drops what the new agent has published, or the agent has seen the old features and written nothing.
 
 ## Clean up an interrupted run
 
