@@ -20,9 +20,11 @@ import (
 	"strings"
 	"testing"
 
+	vpcresourcesv1beta1 "github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1beta1"
 	mock_condition "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/condition"
 	mock_utils "github.com/aws/amazon-vpc-resource-controller-k8s/mocks/amazon-vcp-resource-controller-k8s/pkg/utils"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
@@ -33,6 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
@@ -97,6 +100,22 @@ func TestPodMutationWebHook_Handle(t *testing.T) {
 	hostNetworkPod := basePod.DeepCopy()
 	hostNetworkPod.Spec.HostNetwork = true
 	hostNetworkPodRaw, err := json.Marshal(hostNetworkPod)
+	assert.NoError(t, err)
+
+	// Mirror Pod, as the kubelet creates it for a static pod: it has the mirror annotation, is
+	// bound to its node and has no ServiceAccount
+	mirrorPod := basePod.DeepCopy()
+	mirrorPod.Name = name + "-node-1"
+	mirrorPod.Annotations[corev1.MirrorPodAnnotationKey] = "0123456789abcdef"
+	mirrorPod.Spec.NodeName = "node-1"
+	mirrorPod.Spec.ServiceAccountName = ""
+	mirrorPodRaw, err := json.Marshal(mirrorPod)
+	assert.NoError(t, err)
+
+	// Mirror Pod of a static pod running on a Windows node
+	windowsMirrorPod := mirrorPod.DeepCopy()
+	windowsMirrorPod.Spec.NodeSelector[config.NodeLabelOS] = config.OSWindows
+	windowsMirrorPodRaw, err := json.Marshal(windowsMirrorPod)
 	assert.NoError(t, err)
 
 	// Windows Pod with non-beta label
@@ -393,6 +412,40 @@ func TestPodMutationWebHook_Handle(t *testing.T) {
 			},
 		},
 		{
+			// No mock invocation: the SGP lookup, which fails for a pod without a
+			// ServiceAccount, must not be called for a mirror pod
+			name: "[MirrorPod] should be allowed without SGP lookup or patch",
+			req: admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Object: runtime.RawExtension{
+						Raw:    mirrorPodRaw,
+						Object: mirrorPod,
+					},
+				},
+			},
+			want: admission.Response{
+				AdmissionResponse: admissionv1.AdmissionResponse{
+					Allowed: true,
+				},
+			},
+		},
+		{
+			name: "[MirrorPod] on Windows should be allowed without IPv4 address injection",
+			req: admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Object: runtime.RawExtension{
+						Raw:    windowsMirrorPodRaw,
+						Object: windowsMirrorPod,
+					},
+				},
+			},
+			want: admission.Response{
+				AdmissionResponse: admissionv1.AdmissionResponse{
+					Allowed: true,
+				},
+			},
+		},
+		{
 			name: "[Windows] with non-beta label, should be allowed",
 			req: admission.Request{
 				AdmissionRequest: admissionv1.AdmissionRequest{
@@ -633,6 +686,71 @@ func TestPodMutationWebHook_Handle_PatchMatchesRawObject(t *testing.T) {
 				assert.True(t, parentExists, "patch %s %s has no parent in the raw object", p.Operation, p.Path)
 			}
 			assert.True(t, paths[tt.wantPath], "missing patch at %s, got %v", tt.wantPath, got.Patches)
+		})
+	}
+}
+
+// TestPodMutationWebHook_Handle_MirrorPodWithoutServiceAccount runs the webhook with the real
+// SGP lookup against a cluster that has no SecurityGroupPolicy and no ServiceAccount. A mirror
+// pod is allowed, while a regular pod that references a missing ServiceAccount is still denied.
+// See https://github.com/aws/amazon-vpc-resource-controller-k8s/issues/351
+func TestPodMutationWebHook_Handle_MirrorPodWithoutServiceAccount(t *testing.T) {
+	schema := runtime.NewScheme()
+	assert.NoError(t, clientgoscheme.AddToScheme(schema))
+	assert.NoError(t, vpcresourcesv1beta1.AddToScheme(schema))
+
+	h := &PodMutationWebHook{
+		decoder: admission.NewDecoder(schema),
+		Log:     zap.New(),
+		SGPAPI:  utils.NewSecurityGroupForPodsAPI(fake.NewClientBuilder().WithScheme(schema).Build(), zap.New()),
+	}
+
+	newPod := func(annotations map[string]string) *corev1.Pod {
+		return &corev1.Pod{
+			TypeMeta: metav1.TypeMeta{Kind: "Pod", APIVersion: "v1"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "capture-node-1",
+				Namespace:   "kube-system",
+				Annotations: annotations,
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   "node-1",
+				Containers: []corev1.Container{{Name: "capture", Image: "capture"}},
+			},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		pod         *corev1.Pod
+		wantAllowed bool
+	}{
+		{
+			name:        "mirror pod is allowed",
+			pod:         newPod(map[string]string{corev1.MirrorPodAnnotationKey: "0123456789abcdef"}),
+			wantAllowed: true,
+		},
+		{
+			name:        "regular pod with a missing ServiceAccount is still denied",
+			pod:         newPod(nil),
+			wantAllowed: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := json.Marshal(tt.pod)
+			assert.NoError(t, err)
+
+			got := h.Handle(context.TODO(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Namespace: tt.pod.Namespace,
+					Object:    runtime.RawExtension{Raw: raw},
+				},
+			})
+
+			assert.Equal(t, tt.wantAllowed, got.Allowed, got.Result.Message)
+			assert.Empty(t, got.Patches)
 		})
 	}
 }
