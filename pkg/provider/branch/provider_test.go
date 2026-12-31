@@ -107,6 +107,7 @@ func getProviderAndMocks(ctrl *gomock.Controller) (branchENIProvider, *mock_pod.
 		log:              log,
 		trunksByInstance: make(map[string]trunkRegistration),
 		trunksByNode:     make(map[string][]trunk.TrunkENI),
+		podWrites:        make(map[string]int),
 		ctx:              ctx,
 	}, mockPodAPI, mockSGPAPI, mockK8sAPI
 }
@@ -123,6 +124,7 @@ func getProviderAndMockK8sWrapper(ctrl *gomock.Controller) (branchENIProvider, *
 		log:              log,
 		trunksByInstance: make(map[string]trunkRegistration),
 		trunksByNode:     make(map[string][]trunk.TrunkENI),
+		podWrites:        make(map[string]int),
 	}, mockK8sWrapper
 }
 
@@ -133,6 +135,7 @@ func getProviderWithMockWorker(ctrl *gomock.Controller) (branchENIProvider, *moc
 		workerPool:       mockWorker,
 		trunksByInstance: make(map[string]trunkRegistration),
 		trunksByNode:     make(map[string][]trunk.TrunkENI),
+		podWrites:        make(map[string]int),
 	}, mockWorker
 }
 
@@ -148,6 +151,7 @@ func getProvider() branchENIProvider {
 		log:              log,
 		trunksByInstance: make(map[string]trunkRegistration),
 		trunksByNode:     make(map[string][]trunk.TrunkENI),
+		podWrites:        make(map[string]int),
 	}
 }
 
@@ -231,6 +235,7 @@ func prepareInitResourceSuccess(
 		workerPool:       mockWorker,
 		trunksByInstance: make(map[string]trunkRegistration),
 		trunksByNode:     make(map[string][]trunk.TrunkENI),
+		podWrites:        make(map[string]int),
 	}
 
 	mockInstance.EXPECT().Name().Return(NodeName)

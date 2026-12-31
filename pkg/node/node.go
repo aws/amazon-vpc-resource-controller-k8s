@@ -131,6 +131,10 @@ func (e *ErrInitResources) Error() string {
 	return fmt.Sprintf("%s: %v", e.Message, e.Err)
 }
 
+func (e *ErrInitResources) Unwrap() error {
+	return e.Err
+}
+
 type Node interface {
 	InitResources(resourceManager resource.ResourceManager) error
 	DeleteResources(resourceManager resource.ResourceManager) error

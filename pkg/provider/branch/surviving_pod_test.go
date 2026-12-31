@@ -117,7 +117,7 @@ func newSurvivor(t *testing.T) *survivor {
 		Return([]*ec2types.NetworkInterface{{NetworkInterfaceId: aws.String(oldBranchENI)}}, nil).AnyTimes()
 	s.provider = &branchENIProvider{
 		log: logr.Discard(), workerPool: queue, ctx: context.Background(),
-		trunksByInstance: map[string]trunkRegistration{}, trunksByNode: map[string][]trunk.TrunkENI{},
+		trunksByInstance: map[string]trunkRegistration{}, trunksByNode: map[string][]trunk.TrunkENI{}, podWrites: make(map[string]int),
 		apiWrapper: api.Wrapper{
 			K8sAPI: k8sAPI, EC2API: s.ec2API, SGPAPI: sgp, PodAPI: pod.NewPodAPIWrapper(s.informer, s.live, clientset.CoreV1()),
 		},

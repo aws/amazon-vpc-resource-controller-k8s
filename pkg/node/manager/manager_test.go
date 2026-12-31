@@ -32,6 +32,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/healthz"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/node"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/utils"
 
 	"github.com/go-logr/logr/funcr"
@@ -682,6 +683,23 @@ func Test_performAsyncOperation_fail(t *testing.T) {
 	_, err := mock.Manager.performAsyncOperation(job)
 	assert.NotContains(t, mock.Manager.dataStore, nodeName) // It should be cleared from cache
 	assert.NoError(t, err)
+}
+
+// A postponed Init runs again without a new Node event, and holds no lock or worker until then.
+func Test_performAsyncOperation_initLater(t *testing.T) {
+	mock := NewMock(gomock.NewController(t), map[string]node.Node{})
+	mock.Manager.dataStore[nodeName] = mock.MockNode
+	mock.MockK8sAPI.EXPECT().GetNode(nodeName).Return(v1Node, nil).AnyTimes()
+	mock.MockK8sAPI.EXPECT().BroadcastEvent(v1Node, utils.VersionNotice, gomock.Any(), v1.EventTypeNormal).AnyTimes()
+	mock.MockNode.EXPECT().InitResources(mock.MockResourceManager).
+		Return(&node.ErrInitResources{Err: fmt.Errorf("busy: %w", provider.ErrInitLater)})
+
+	result, err := mock.Manager.performAsyncOperation(AsyncOperationJob{node: mock.MockNode, nodeName: nodeName, op: Init})
+
+	assert.NoError(t, err)
+	assert.Equal(t, time.Second, result.RequeueAfter)
+	assert.True(t, result.Requeue)
+	assert.Contains(t, mock.Manager.dataStore, nodeName)
 }
 
 func Test_performAsyncOperation_fail_pausingHealthCheck(t *testing.T) {

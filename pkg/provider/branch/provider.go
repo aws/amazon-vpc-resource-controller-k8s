@@ -132,6 +132,8 @@ type branchENIProvider struct {
 	lock             sync.RWMutex
 	trunksByInstance map[string]trunkRegistration
 	trunksByNode     map[string][]trunk.TrunkENI
+	// podWrites counts, per node name, the create jobs between their last trunk check and the end of their pod write
+	podWrites map[string]int
 	// workerPool is the worker pool and queue for submitting async job
 	workerPool worker.Worker
 	// apiWrapper
@@ -154,6 +156,7 @@ func NewBranchENIProvider(logger logr.Logger, wrapper api.Wrapper,
 		workerPool:       worker,
 		trunksByInstance: make(map[string]trunkRegistration),
 		trunksByNode:     make(map[string][]trunk.TrunkENI),
+		podWrites:        make(map[string]int),
 		conditions:       conditions,
 		ctx:              ctx,
 	}
@@ -205,6 +208,14 @@ func (b *branchENIProvider) InitResource(instance ec2.EC2Instance) error {
 			b.publishTrunk(nodeName, instance, earlier.trunk)
 			return nil
 		}
+	}
+	// A create job of an earlier instance can be past its last trunk check and still write its branch ENI to a pod. One
+	// that checks later fails, because the Node names this instance.
+	b.lock.RLock()
+	writing := b.podWrites[nodeName] > 0
+	b.lock.RUnlock()
+	if writing {
+		return fmt.Errorf("a branch ENI of an earlier instance is being written to a pod: %w", provider.ErrInitLater)
 	}
 	trunkENI := trunk.NewTrunkENI(log, instance, b.apiWrapper.EC2API)
 
@@ -597,9 +608,11 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 		return ctrl.Result{}, err
 	}
 
+	start = time.Now()
 	// The node can be replaced under the same name during the EC2 calls above; annotating the pod with
 	// branch ENIs on the replaced instance's trunk would blackhole its networking.
-	if current, _ := b.getTrunkFromCache(nodeName); current != trunkENI {
+	stillCurrent, err := b.annotateIfCurrent(pod, trunkENI, string(jsonBytes))
+	if !stillCurrent {
 		trunkENI.PushENIsToFrontOfDeleteQueue(pod, branchENIs)
 		b.log.Info("pushed the ENIs to the delete queue as the node was replaced during branch ENI creation",
 			"ENI/s", branchENIs)
@@ -608,11 +621,6 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 		trunkENI.DeleteCooledDownENIs(time.Time{})
 		return ctrl.Result{RequeueAfter: preparationRetryPeriod, Requeue: true}, nil
 	}
-
-	start = time.Now()
-	// Annotate the pod with the created resources
-	err = b.apiWrapper.PodAPI.AnnotatePod(pod.Namespace, pod.Name, pod.UID,
-		config.ResourceNamePodENI, string(jsonBytes))
 	if err != nil {
 		// The annotation can have been written nevertheless, so the ENIs are not deleted before their cooldown.
 		trunkENI.PushBranchENIsToCoolDownQueue(string(pod.UID))
@@ -633,6 +641,26 @@ func (b *branchENIProvider) CreateAndAnnotateResources(podNamespace string, podN
 	log.Info("created and annotated branch interface/s successfully", "branches", branchENIs)
 
 	return ctrl.Result{}, nil
+}
+
+// annotateIfCurrent annotates the pod with the branch ENIs unless its node has another trunk now. Another instance is not
+// initialized between the check and the end of the write.
+func (b *branchENIProvider) annotateIfCurrent(pod *v1.Pod, trunkENI trunk.TrunkENI, branchENIs string) (bool, error) {
+	b.countPodWrite(pod.Spec.NodeName, 1)
+	defer b.countPodWrite(pod.Spec.NodeName, -1)
+	if current, _ := b.getTrunkFromCache(pod.Spec.NodeName); current != trunkENI {
+		return false, nil
+	}
+	return true, b.apiWrapper.PodAPI.AnnotatePod(pod.Namespace, pod.Name, pod.UID, config.ResourceNamePodENI, branchENIs)
+}
+
+func (b *branchENIProvider) countPodWrite(nodeName string, change int) {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	b.podWrites[nodeName] += change
+	if b.podWrites[nodeName] == 0 {
+		delete(b.podWrites, nodeName)
+	}
 }
 
 func (b *branchENIProvider) DeleteBranchUsedByPods(nodeName string, UID string) (ctrl.Result, error) {

@@ -25,6 +25,7 @@ import (
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/ec2"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/config"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/k8s/pod"
+	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/branch/cooldown"
 	"github.com/aws/amazon-vpc-resource-controller-k8s/pkg/provider/branch/trunk"
 
@@ -310,6 +311,44 @@ func TestReRegistration_CreateJobAcrossReRegistration(t *testing.T) {
 	}
 }
 
+// The create job of the old instance has passed its last trunk check when another instance gets the node name.
+func TestPodWriteOfTheOldInstanceEndsBeforeTheNewTrunk(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newReRegistration(t)
+		first := r.newInstance(sameInstance, "")
+		r.init(first)
+		r.step = "before-patch"
+		written := make(chan error, 1)
+		go func() {
+			_, err := r.provider.CreateAndAnnotateResources("default", "pod", 1)
+			written <- err
+		}()
+		<-r.hit
+		require.NoError(t, r.provider.DeInitResource(first))
+
+		r.nics = nil
+		second := r.newInstance("i-other", "")
+		r.current = branchEligibleNode(NodeName, "i-other")
+		require.ErrorIs(t, r.provider.InitResource(second), provider.ErrInitLater)
+		close(r.resume)
+		require.NoError(t, <-written)
+		require.Empty(t, r.provider.podWrites)
+		r.ec2API.EXPECT().CreateAndAttachNetworkInterface(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
+			gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&ec2types.NetworkInterface{NetworkInterfaceId: aws.String("trunk-new")}, nil)
+		require.NoError(t, r.provider.InitResource(second))
+		require.NotContains(t, r.get("pod").Annotations, config.ResourceNamePodENI, "the pod kept the branch ENI of the old instance")
+
+		delete(r.enis, "eni-b1") // it is on the old trunk, so its VLAN is free on the new one
+		r.events()
+		r.create("pod")
+		require.Contains(t, r.get("pod").Annotations[config.ResourceNamePodENI], "eni-b2")
+		current, _ := r.provider.getTrunkFromCache(NodeName)
+		require.Equal(t, "trunk-new", current.TrunkENIID())
+		require.Equal(t, "eni-b2", current.Introspect().PodToBranchENI["uid"][0].ID)
+	})
+}
+
 // Init has read the branch ENIs but not published the trunk while the whole job runs.
 func TestReRegistration_CreateJobInsideInit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -403,7 +442,7 @@ func TestReRegistration_LeaderChange(t *testing.T) {
 		<-r.hit
 		old := r.provider
 		r.provider = &branchENIProvider{log: old.log, workerPool: old.workerPool, ctx: old.ctx, apiWrapper: old.apiWrapper,
-			trunksByInstance: map[string]trunkRegistration{}, trunksByNode: map[string][]trunk.TrunkENI{}}
+			trunksByInstance: map[string]trunkRegistration{}, trunksByNode: map[string][]trunk.TrunkENI{}, podWrites: make(map[string]int)}
 		r.init(r.newInstance(sameInstance, ""))
 		close(r.resume)
 		<-done
