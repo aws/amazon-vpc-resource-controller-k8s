@@ -15,7 +15,6 @@ package api
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -35,7 +34,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
-	"github.com/aws/smithy-go"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
@@ -743,8 +741,8 @@ func (e *ec2Wrapper) DescribeNetworkInterfacesPagesWithRetry(input *ec2.Describe
 				ec2DescribeNetworkInterfacesPagesAPIErrCnt.Inc()
 				apiError = err
 
-				var ae smithy.APIError
-				if errors.As(err, &ae) && ae.ErrorCode() == "Throttling" && attempt < MaxRetries {
+				// EC2 reports throttling as RequestLimitExceeded; the SDK's default throttle codes include it.
+				if retry.IsErrorThrottles(retry.DefaultThrottles).IsErrorThrottle(err).Bool() && attempt < MaxRetries {
 					e.log.Info("Throttling error, will retry", "attempt", attempt)
 					backoff := time.Duration(attempt) * 500 * time.Millisecond
 					time.Sleep(wait.Jitter(backoff, 0.1))
